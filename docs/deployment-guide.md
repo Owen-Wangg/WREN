@@ -25,7 +25,9 @@ This guide deploys the WREN writing coach into an AWS account.
       - [Hosting, CI/CD, images, and ECR ownership](#hosting-cicd-images-and-ecr-ownership)
         - [External ECR safety requirement](#external-ecr-safety-requirement)
       - [Serving the frontend on a custom domain](#serving-the-frontend-on-a-custom-domain)
+      - [Pinning CORS origins](#pinning-cors-origins)
       - [Restricting signup to email domains](#restricting-signup-to-email-domains)
+      - [Sending Cognito email through SES](#sending-cognito-email-through-ses)
       - [Recovery and automation controls](#recovery-and-automation-controls)
       - [Preview and protected teardown](#preview-and-protected-teardown)
   - [Monitoring and Operational Ownership](#monitoring-and-operational-ownership)
@@ -52,19 +54,19 @@ Default naming uses project `wren` and environment `dev`, so stacks are named `w
 
 ## Architecture at a Glance
 
-| Stack | Where it deploys | Role |
-| --- | --- | --- |
-| `Config` | Data-plane Region | SSM Parameter Store (display name, Bedrock model id) and a Bedrock Guardrail |
-| `Vpc` | Data-plane Region | Three-tier VPC, NAT gateway, VPC endpoints, flow logs |
-| `Storage` | Data-plane Region | S3 buckets (documents, reference material) and DynamoDB conversation table |
-| `Cognito` | Data-plane Region | User pool, app client, `SystemAdmin` group |
-| `Database` | Data-plane Region | RDS PostgreSQL 16.13 (`db.t3.medium`), RDS Proxy, schema migrations |
-| `Cicd` | Data-plane Region | Always-present ECR repo/import + Compute permissions boundary; CodePipeline built by default (opt out with `WREN_ENABLE_CICD=false`) |
-| `Compute` | Data-plane Region | Named Lambdas (Document, Admin, Audit, Feedback Orchestrator, Feedback Engine, Notification, authorizers), SQS, AppSync |
-| `Api` | Data-plane Region | REST API Gateway from `cdk/lib/openapi.yaml` |
-| `Observability` | Data-plane Region | CloudWatch log retention and alarms |
-| `CloudFrontWaf` | `us-east-1` (WAF control plane for CloudFront scope) | CloudFront distribution + CloudFront-scoped WAF |
-| `Amplify` | Data-plane Region | Frontend hosting (only if GitHub owner/repo are set) |
+| Stack           | Where it deploys                                     | Role                                                                                                                                 |
+| --------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `Config`        | Data-plane Region                                    | SSM Parameter Store (display name, Bedrock model id) and a Bedrock Guardrail                                                         |
+| `Vpc`           | Data-plane Region                                    | Three-tier VPC, NAT gateway, VPC endpoints, flow logs                                                                                |
+| `Storage`       | Data-plane Region                                    | S3 buckets (documents, reference material) and DynamoDB conversation table                                                           |
+| `Cognito`       | Data-plane Region                                    | User pool, app client, `SystemAdmin` group                                                                                           |
+| `Database`      | Data-plane Region                                    | RDS PostgreSQL 16.13 (`db.t3.medium`), RDS Proxy, schema migrations                                                                  |
+| `Cicd`          | Data-plane Region                                    | Always-present ECR repo/import + Compute permissions boundary; CodePipeline built by default (opt out with `WREN_ENABLE_CICD=false`) |
+| `Compute`       | Data-plane Region                                    | Named Lambdas (Document, Admin, Audit, Feedback Orchestrator, Feedback Engine, Notification, authorizers), SQS, AppSync              |
+| `Api`           | Data-plane Region                                    | REST API Gateway from `cdk/lib/openapi.yaml`                                                                                         |
+| `Observability` | Data-plane Region                                    | CloudWatch log retention and alarms                                                                                                  |
+| `CloudFrontWaf` | `us-east-1` (WAF control plane for CloudFront scope) | CloudFront distribution + CloudFront-scoped WAF                                                                                      |
+| `Amplify`       | Data-plane Region                                    | Frontend hosting (only if GitHub owner/repo are set)                                                                                 |
 
 ---
 
@@ -116,12 +118,13 @@ This is the recommended path for a first-time deployment. Follow the steps in or
 ### Step 1 — Prerequisites (one-time setup)
 
 1. Install the tools in [Requirements](#requirements) (git, AWS CLI v2, Node.js 22+).
-2. Sign in to AWS and select your profile: `aws sso login --profile <your-profile>`, then `export AWS_PROFILE=<your-profile>` (PowerShell: `$env:AWS_PROFILE = "<your-profile>"`). 
+2. Sign in to AWS and select your profile: `aws sso login --profile <your-profile>`, then `export AWS_PROFILE=<your-profile>` (PowerShell: `$env:AWS_PROFILE = "<your-profile>"`).
 3. **Enable the Bedrock model.** In the AWS Console, open **Amazon Bedrock → Model access** in your target Region and enable the default model (`us.anthropic.claude-sonnet-4-6`) or the one you set in `WREN_BEDROCK_MODEL_ID`. Without this, the app deploys but feedback generation fails.
 4. **Authorize the AWS Amplify GitHub App on your repository (required).** Amplify connects to GitHub through its GitHub App, so the app must be installed and authorized on the GitHub account/org that owns your repo **before** you deploy. If you skip this, the Amplify build fails at provisioning with the misleading error `!!! Unable to assume specified IAM Role` — Amplify can't reach the repo, so the build never even clones it.
    - In a browser, open the Region-specific installation URL, replacing `<region>` with your deploy Region (for example `ca-central-1`):
 
      `https://github.com/apps/aws-amplify-<region>/installations/new`
+
    - Choose the GitHub account or organization that owns your WREN repo.
    - Select **Only select repositories** and pick your WREN repo (or **All repositories**), then choose **Install & Authorize**.
    - Confirm it worked under **GitHub → Settings → Applications → Installed GitHub Apps** (for an organization: **Organization → Settings → GitHub Apps**) — you should see **AWS Amplify (`<region>`)** listed with access to the repo.
@@ -186,7 +189,7 @@ npm run deploy
 
 </details>
 
-> 
+>
 
 **What you should see:** the workflow verifies AWS/Bedrock, bootstraps, builds the image in CodeBuild, deploys the stacks, and then **pauses with exit code 3**, printing an Amplify sign-up URL and asking you to create the first-admin account. Do not close the terminal Keep the same terminal open.
 
@@ -201,7 +204,6 @@ npm run deploy
    export WREN_SKIP_INSTALL=true   # PowerShell: $env:WREN_SKIP_INSTALL = "true"
    npm run deploy
    ```
-
 
 No further `npm run deploy` is required. The account is not `TechnicalAdmin` yet — go to Step 4 and sign in.
 
@@ -254,16 +256,16 @@ The runnable workflow is intentionally kept in source alongside the infrastructu
 
 For the default hosted deployment, set only the following variables before the first `npm run deploy`.
 
-| Variable | Default | Standard deployment use |
-| --- | --- | --- |
-| `AWS_PROFILE` | AWS CLI default credential chain | The named AWS CLI/SSO profile that selects the target account — the environment-variable equivalent of `--profile <name>`. This is how you choose which account WREN deploys into; set it and you do not need to supply the account ID. |
-| `WREN_EXPECTED_ACCOUNT_ID` | unset | Optional safety guard: your expected 12-digit AWS account ID. When set, the deploy aborts if the active profile resolves to a different account. Optional for interactive deploys (the profile already selects the account); **required** for production or non-interactive deployments. |
-| `WREN_GITHUB_OWNER` / `WREN_GITHUB_REPO` | unset | GitHub owner and repository for the default Amplify-hosted frontend. |
-| `WREN_GITHUB_BRANCH` | `main` | GitHub branch deployed by Amplify. |
-| `WREN_GITHUB_TOKEN` | unset | GitHub personal access token used to create the Amplify and CI/CD secrets. **Required on first setup** because CI/CD is built by default; it can be omitted on later runs once both secrets already exist. |
-| `WREN_ENABLE_CICD` | `true` | Builds the CodePipeline CI/CD pipeline by default. Leave it at `true` for the standard path; set `false` only to skip the pipeline. |
-| `WREN_REQUIRE_APPROVAL` | `broadening` interactively; otherwise `never` | Set to `never` for the standard `npm run deploy`. The deploy runs CDK without an attached terminal, so the default `broadening` prompt for IAM changes cannot be answered and aborts with `terminal (TTY) is not attached`. `never` applies those changes without prompting; for production, review the change first with `WREN_DRY_RUN=true`. |
-| `WREN_ADMIN_EMAIL` | unset | Email address for the intended first administrator. The guided first-admin flow uses this value to pick who becomes admin. After run #2 completes, that user signs in to the application to receive `TechnicalAdmin`. |
+| Variable                                 | Default                                       | Standard deployment use                                                                                                                                                                                                                                                                                                                        |
+| ---------------------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AWS_PROFILE`                            | AWS CLI default credential chain              | The named AWS CLI/SSO profile that selects the target account — the environment-variable equivalent of `--profile <name>`. This is how you choose which account WREN deploys into; set it and you do not need to supply the account ID.                                                                                                        |
+| `WREN_EXPECTED_ACCOUNT_ID`               | unset                                         | Optional safety guard: your expected 12-digit AWS account ID. When set, the deploy aborts if the active profile resolves to a different account. Optional for interactive deploys (the profile already selects the account); **required** for production or non-interactive deployments.                                                       |
+| `WREN_GITHUB_OWNER` / `WREN_GITHUB_REPO` | unset                                         | GitHub owner and repository for the default Amplify-hosted frontend.                                                                                                                                                                                                                                                                           |
+| `WREN_GITHUB_BRANCH`                     | `main`                                        | GitHub branch deployed by Amplify.                                                                                                                                                                                                                                                                                                             |
+| `WREN_GITHUB_TOKEN`                      | unset                                         | GitHub personal access token used to create the Amplify and CI/CD secrets. **Required on first setup** because CI/CD is built by default; it can be omitted on later runs once both secrets already exist.                                                                                                                                     |
+| `WREN_ENABLE_CICD`                       | `true`                                        | Builds the CodePipeline CI/CD pipeline by default. Leave it at `true` for the standard path; set `false` only to skip the pipeline.                                                                                                                                                                                                            |
+| `WREN_REQUIRE_APPROVAL`                  | `broadening` interactively; otherwise `never` | Set to `never` for the standard `npm run deploy`. The deploy runs CDK without an attached terminal, so the default `broadening` prompt for IAM changes cannot be answered and aborts with `terminal (TTY) is not attached`. `never` applies those changes without prompting; for production, review the change first with `WREN_DRY_RUN=true`. |
+| `WREN_ADMIN_EMAIL`                       | unset                                         | Email address for the intended first administrator. The guided first-admin flow uses this value to pick who becomes admin. After run #2 completes, that user signs in to the application to receive `TechnicalAdmin`.                                                                                                                          |
 
 All target customization, API-only hosting, CI/CD, ECR ownership, image, recovery, automation, preview, and teardown variables are in [Advanced deployment configuration](#advanced-deployment-configuration). Leave them unset for the standard path.
 
@@ -277,30 +279,30 @@ Do not commit GitHub personal access tokens to source control. The deployment wo
 
 #### AWS target and application identity
 
-| Variable | Default | Use only when |
-| --- | --- | --- |
-| `AWS_PROFILE` | AWS CLI default credential chain | Selecting a named AWS CLI profile or SSO session. This is the standard, recommended way to pick the target account (see [Variables for the standard deployment](#variables-for-the-standard-deployment)); it is listed here only for completeness. Standard AWS credential environment variables also work. |
-| `WREN_REGION` | `ca-central-1` | Deploying the data plane outside the default Region. The CloudFront WAF stack and its second CDK bootstrap remain in `us-east-1`. |
-| `WREN_APP_NAME` | `LEON` | Changing the user-facing display name in the UI and email. The default is `LEON` for backward compatibility with existing deployments; new deployments should set this to the intended display name (for example `WREN`). Should be done at the start of the deployment only |
-| `WREN_BEDROCK_MODEL_ID` | `us.anthropic.claude-sonnet-4-6` | You only need this if your account/Region cannot access the default or you want to start on another model. A Technical Admin can change the model in-app afterward, and that choice overrides this deploy-time value.
-| `WREN_PROJECT_NAME` | `wren` | Changing the lowercase resource-name prefix component. |
-| `WREN_ENVIRONMENT` | `dev` | Deploying a distinct environment, such as `staging` or `prod`. Production deployments require `WREN_EXPECTED_ACCOUNT_ID`. |
-| `WREN_STACK_PREFIX` | `{project}-{environment}` | Supplying the derived stack prefix explicitly. Its value must exactly equal `WREN_PROJECT_NAME-WREN_ENVIRONMENT`. |
+| Variable                | Default                          | Use only when                                                                                                                                                                                                                                                                                               |
+| ----------------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AWS_PROFILE`           | AWS CLI default credential chain | Selecting a named AWS CLI profile or SSO session. This is the standard, recommended way to pick the target account (see [Variables for the standard deployment](#variables-for-the-standard-deployment)); it is listed here only for completeness. Standard AWS credential environment variables also work. |
+| `WREN_REGION`           | `ca-central-1`                   | Deploying the data plane outside the default Region. The CloudFront WAF stack and its second CDK bootstrap remain in `us-east-1`.                                                                                                                                                                           |
+| `WREN_APP_NAME`         | `LEON`                           | Changing the user-facing display name in the UI and email. The default is `LEON` for backward compatibility with existing deployments; new deployments should set this to the intended display name (for example `WREN`). Should be done at the start of the deployment only                                |
+| `WREN_BEDROCK_MODEL_ID` | `us.anthropic.claude-sonnet-4-6` | You only need this if your account/Region cannot access the default or you want to start on another model. A Technical Admin can change the model in-app afterward, and that choice overrides this deploy-time value.                                                                                       |
+| `WREN_PROJECT_NAME`     | `wren`                           | Changing the lowercase resource-name prefix component.                                                                                                                                                                                                                                                      |
+| `WREN_ENVIRONMENT`      | `dev`                            | Deploying a distinct environment, such as `staging` or `prod`. Production deployments require `WREN_EXPECTED_ACCOUNT_ID`.                                                                                                                                                                                   |
+| `WREN_STACK_PREFIX`     | `{project}-{environment}`        | Supplying the derived stack prefix explicitly. Its value must exactly equal `WREN_PROJECT_NAME-WREN_ENVIRONMENT`.                                                                                                                                                                                           |
 
 **Changing the stack prefix.** The stack prefix (default `wren-dev`, producing stacks like `wren-dev-Vpc`) is always derived as `{WREN_PROJECT_NAME}-{WREN_ENVIRONMENT}`. To change it, set those two variables — for example `WREN_PROJECT_NAME=myproject` and `WREN_ENVIRONMENT=staging` yields the prefix `myproject-staging`. Both must start with a lowercase letter and contain only lowercase letters, digits, or hyphens. `WREN_STACK_PREFIX` does **not** override the prefix freely; if set, it must exactly equal the derived value, so it only serves to assert the prefix you expect (the deploy fails otherwise).
 
 #### Hosting, CI/CD, images, and ECR ownership
 
-| Variable | Default | Use only when |
-| --- | --- | --- |
-| `WREN_ENABLE_AMPLIFY` | `true` | Running an API-only deployment with `false`. GitHub owner/repository variables become optional only when both Amplify and CI/CD are disabled. |
-| `WREN_CUSTOM_DOMAIN` | unset | Serving the frontend on your own domain instead of only the Amplify default. Set a bare hostname such as `example.com`; the production branch is mapped to the root and `www`. When unset, the frontend is reachable only via the Amplify default `*.amplifyapp.com` domain. No domain is hard-coded. See [Serving the frontend on a custom domain](#serving-the-frontend-on-a-custom-domain). |
-| `WREN_ALLOWED_EMAIL_DOMAINS` | **required** | Exact email hostnames allowed to create **new** accounts (for example `example.ca`). `npm run deploy` fails when this is unset or empty; an empty list denies every sign-up. Existing accounts can always sign in. See [Restricting signup to email domains](#restricting-signup-to-email-domains). |
-| `WREN_ALARM_EMAIL` | unset | Delivering CloudWatch security and operational alarms. Set the email address subscribed to the `${stackPrefix}-alarms` SNS topics (metric-filter, CloudTrail, DLQ, error/throttle, latency). When unset, the topics have no subscriber and alarms reach nobody. This is an operations recipient (a shared mailbox or distribution list is fine) and is **not** restricted to `WREN_ALLOWED_EMAIL_DOMAINS`. Persist it so later deploys do not drop the subscription. See [Monitoring and Operational Ownership](#monitoring-and-operational-ownership). |
-| `WREN_CORS_ALLOWED_ORIGINS` | unset | Pinning the browser origins allowed by API Gateway, Lambda responses, and the documents (PII) S3 bucket. Comma-separated exact origins (`scheme://host[:port]`, no wildcard or path). Setting at least one exact origin drops the broad `https://*.amplifyapp.com` S3 fallback. See [Pinning CORS origins](#pinning-cors-origins). |
-| `WREN_ENABLE_CICD` | `true` | Skipping the CodePipeline CI/CD pipeline with `false`. Enabled by default, so the standard path builds it and needs `WREN_GITHUB_TOKEN` on first setup; the `Cicd` prerequisite stack is created regardless. |
-| `WREN_ECR_OWNERSHIP` | `managed` | Reusing a verified pre-existing repository by setting `external`. New deployments should keep `managed`; ownership is never silently adopted. |
-| `WREN_ENGINE_IMAGE_TAG` | commit-scoped `src-<shortsha>` | Forcing a specific ECR image tag instead of the commit-derived one. By default the workflow builds the image under `src-<first 12 of the commit sha>` and pins the deployed Lambda to the resulting immutable **digest**; leave this unset for that commit-safe behavior. Setting it bypasses commit-scoping, so safe reuse then relies on the checkpoint's recorded source commit matching the revision being deployed. See [How the Feedback Engine image is built](#how-the-feedback-engine-image-is-built). |
+| Variable                     | Default                        | Use only when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ---------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `WREN_ENABLE_AMPLIFY`        | `true`                         | Running an API-only deployment with `false`. GitHub owner/repository variables become optional only when both Amplify and CI/CD are disabled.                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `WREN_CUSTOM_DOMAIN`         | unset                          | Serving the frontend on your own domain instead of only the Amplify default. Set a bare hostname such as `example.com`; the production branch is mapped to the root and `www`. When unset, the frontend is reachable only via the Amplify default `*.amplifyapp.com` domain. No domain is hard-coded. See [Serving the frontend on a custom domain](#serving-the-frontend-on-a-custom-domain).                                                                                                                                                          |
+| `WREN_ALLOWED_EMAIL_DOMAINS` | **required**                   | Exact email hostnames allowed to create **new** accounts (for example `example.ca`). `npm run deploy` fails when this is unset or empty; an empty list denies every sign-up. Existing accounts can always sign in. See [Restricting signup to email domains](#restricting-signup-to-email-domains).                                                                                                                                                                                                                                                     |
+| `WREN_ALARM_EMAIL`           | unset                          | Delivering CloudWatch security and operational alarms. Set the email address subscribed to the `${stackPrefix}-alarms` SNS topics (metric-filter, CloudTrail, DLQ, error/throttle, latency). When unset, the topics have no subscriber and alarms reach nobody. This is an operations recipient (a shared mailbox or distribution list is fine) and is **not** restricted to `WREN_ALLOWED_EMAIL_DOMAINS`. Persist it so later deploys do not drop the subscription. See [Monitoring and Operational Ownership](#monitoring-and-operational-ownership). |
+| `WREN_CORS_ALLOWED_ORIGINS`  | unset                          | Pinning the browser origins allowed by API Gateway, Lambda responses, and the documents (PII) S3 bucket. Comma-separated exact origins (`scheme://host[:port]`, no wildcard or path). Setting at least one exact origin drops the broad `https://*.amplifyapp.com` S3 fallback. See [Pinning CORS origins](#pinning-cors-origins).                                                                                                                                                                                                                      |
+| `WREN_ENABLE_CICD`           | `true`                         | Skipping the CodePipeline CI/CD pipeline with `false`. Enabled by default, so the standard path builds it and needs `WREN_GITHUB_TOKEN` on first setup; the `Cicd` prerequisite stack is created regardless.                                                                                                                                                                                                                                                                                                                                            |
+| `WREN_ECR_OWNERSHIP`         | `managed`                      | Reusing a verified pre-existing repository by setting `external`. New deployments should keep `managed`; ownership is never silently adopted.                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `WREN_ENGINE_IMAGE_TAG`      | commit-scoped `src-<shortsha>` | Forcing a specific ECR image tag instead of the commit-derived one. By default the workflow builds the image under `src-<first 12 of the commit sha>` and pins the deployed Lambda to the resulting immutable **digest**; leave this unset for that commit-safe behavior. Setting it bypasses commit-scoping, so safe reuse then relies on the checkpoint's recorded source commit matching the revision being deployed. See [How the Feedback Engine image is built](#how-the-feedback-engine-image-is-built).                                         |
 
 ##### External ECR safety requirement
 
@@ -350,15 +352,22 @@ Wildcards such as `*.example.ca` are rejected. This applies only to new Cognito 
 
 An empty list denies every sign-up. How each command affects the **deployed** list:
 
-| Command | List set? | Effect on the deployed list |
-| --- | --- | --- |
-| `npm run deploy` | `WREN_ALLOWED_EMAIL_DOMAINS` set | Replaced with exactly that value (not merged). To add a domain, pass the full list. |
-| `npm run deploy` | unset or empty | Refuses to run before touching AWS. The deployed list is unchanged. |
-| `cdk deploy` including the Cognito stack (or `--all`) | `-c allowedEmailDomains=…` | Replaced with exactly that value. |
-| `cdk deploy` including the Cognito stack (or `--all`) | no `-c` value | **Cleared**: the PreSignUp Lambda gets an empty list and blocks all new sign-ups until you redeploy with the list. |
-| `cdk synth` / `cdk diff` | either | No change; these never modify deployed resources. |
+| Command                                               | List set?                        | Effect on the deployed list                                                                                                                                                                     |
+| ----------------------------------------------------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run deploy`                                      | `WREN_ALLOWED_EMAIL_DOMAINS` set | Replaced with exactly that value (not merged). To add a domain, pass the full list. The value is also saved to the SSM parameter `/${stackPrefix}/auth/allowed-email-domains`.                  |
+| `npm run deploy`                                      | unset or empty                   | Refuses to run before touching AWS. The deployed list is unchanged.                                                                                                                             |
+| `cdk deploy` including the Cognito stack (or `--all`) | `-c allowedEmailDomains=…`       | Replaced with exactly that value. The SSM parameter is **not** updated.                                                                                                                         |
+| `cdk deploy` including the Cognito stack (or `--all`) | no `-c` value                    | Set to the value of the SSM parameter `/${stackPrefix}/auth/allowed-email-domains`, read at deploy time. If that parameter does not exist, the deploy fails and the deployed list is unchanged. |
+| `cdk synth` / `cdk diff`                              | either                           | No change; these never modify deployed resources.                                                                                                                                               |
 
-Plain `cdk` commands do not read `WREN_ALLOWED_EMAIL_DOMAINS`; they only see CDK context. To avoid retyping the list:
+The SSM parameter is the saved list for each environment. `npm run deploy` writes it; nothing else does. To change the list without the full deploy, update the parameter and then redeploy the Cognito stack (and Amplify, for the signup page message):
+
+```bash
+aws ssm put-parameter --name /wren-dev/auth/allowed-email-domains --type String --overwrite --value "ubc.ca,student.ubc.ca"
+cdk deploy wren-dev-Cognito
+```
+
+Plain `cdk` commands do not read `WREN_ALLOWED_EMAIL_DOMAINS`; they only see CDK context and the SSM parameter. To avoid retyping the list:
 
 - **For `npm run deploy`:** save it as a user environment variable so every new terminal has it.
 
@@ -386,22 +395,36 @@ If you also set `WREN_ADMIN_EMAIL`, that address must use one of the listed doma
 
 The Cognito PreSignUp trigger is the authoritative gate. The Amplify frontend receives the same list so the sign-up form can show a clear error before Cognito.
 
+#### Sending Cognito email through SES
+
+By default Cognito sends verification and password-reset emails with its built-in sender, which AWS limits to about 50 emails per day. That caps new signups at roughly 50 a day. To lift the limit, verify an SES identity you own, request SES production access, and set:
+
+| Variable                   | Default       | Use only when                                                                                                                                          |
+| -------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `WREN_SES_FROM_EMAIL`      | unset         | Sending Cognito email from your SES identity. Saved to SSM and reused by later deploys; `none` switches back to Cognito's default sender.               |
+| `WREN_SES_VERIFIED_DOMAIN` | unset         | The verified SES identity is a domain (must equal the sender's domain) rather than the exact address.                                                  |
+| `WREN_SES_REGION`          | `WREN_REGION` | The SES identity is in another Region Cognito supports for your user pool.                                                                             |
+| `WREN_SES_CREATE_IDENTITY` | `false`       | WREN should create the SES domain identity in a `${stackPrefix}-Email` stack. Requires `WREN_SES_VERIFIED_DOMAIN`.                                     |
+| `WREN_SES_HOSTED_ZONE_ID`  | unset         | The domain has a public Route 53 hosted zone in this account; WREN writes the DKIM records there so SES verifies on its own.                           |
+
+This needs a domain you control. Without one, leave these unset and Cognito keeps its default sender. `npm run deploy` checks that the identity is verified and the SES account is out of the sandbox before it updates Cognito, and pauses with the next step if not. A deploy never deletes the SES identity, including one WREN created. See [SES Email for Cognito](./ses-email-setup.md) for the full setup.
+
 #### Recovery and automation controls
 
-| Variable | Default | Use only when |
-| --- | --- | --- |
-| `WREN_ADMIN_ALREADY_CONFIGURED` | `false` | Recovering a legacy environment that already has an administrator but cannot complete the guided first-admin sign-in flow. |
-| `WREN_BOOTSTRAP_MISSING` | `true` interactively; otherwise `false` | Allowing the workflow to create missing CDK bootstrap stacks. Existing bootstraps are always discovered and reused. |
-| `WREN_REQUIRE_APPROVAL` | `broadening` interactively; otherwise `never` | Choosing the CDK approval mode: `broadening` or `never`. |
-| `WREN_NON_INTERACTIVE` | `CI=true` | Enforcing non-interactive safety behavior. It requires `WREN_EXPECTED_ACCOUNT_ID` and defaults CDK approval to `never`. |
-| `WREN_SKIP_INSTALL` | `false` | Skipping both `npm ci` operations only when the root and `cdk/` `node_modules` directories already exist and are known-good. |
+| Variable                        | Default                                       | Use only when                                                                                                                |
+| ------------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `WREN_ADMIN_ALREADY_CONFIGURED` | `false`                                       | Recovering a legacy environment that already has an administrator but cannot complete the guided first-admin sign-in flow.   |
+| `WREN_BOOTSTRAP_MISSING`        | `true` interactively; otherwise `false`       | Allowing the workflow to create missing CDK bootstrap stacks. Existing bootstraps are always discovered and reused.          |
+| `WREN_REQUIRE_APPROVAL`         | `broadening` interactively; otherwise `never` | Choosing the CDK approval mode: `broadening` or `never`.                                                                     |
+| `WREN_NON_INTERACTIVE`          | `CI=true`                                     | Enforcing non-interactive safety behavior. It requires `WREN_EXPECTED_ACCOUNT_ID` and defaults CDK approval to `never`.      |
+| `WREN_SKIP_INSTALL`             | `false`                                       | Skipping both `npm ci` operations only when the root and `cdk/` `node_modules` directories already exist and are known-good. |
 
 #### Preview and protected teardown
 
-| Variable | Default | Use only when |
-| --- | --- | --- |
-| `WREN_DRY_RUN` | `false` | Discovering and synthesizing deployment or teardown state without mutating AWS resources. |
-| `WREN_UNDEPLOY_CONFIRM` | unset | Authorizing `npm run undeploy`. It is ignored by `npm run deploy`. |
+| Variable                | Default | Use only when                                                                             |
+| ----------------------- | ------- | ----------------------------------------------------------------------------------------- |
+| `WREN_DRY_RUN`          | `false` | Discovering and synthesizing deployment or teardown state without mutating AWS resources. |
+| `WREN_UNDEPLOY_CONFIRM` | unset   | Authorizing `npm run undeploy`. It is ignored by `npm run deploy`.                        |
 
 `npm run undeploy` is deliberately protected and retains application data and foundational resources. Before it makes changes, the command prints the exact confirmation value required for `WREN_UNDEPLOY_CONFIRM`; it has the form `<account-id>/<region>/<stack-prefix>`. Set that complete value exactly, then rerun the command. See [Cleanup](#cleanup) for retained-resource behavior. Implementation details are in the [deployment workflow modules](#deployment-workflow-implementation).
 
@@ -438,13 +461,13 @@ Keep `alarmEmail` in the deployment pipeline or pass it on every future `Observa
 
 The configured alarms are:
 
-| Signal | Alarm condition | What it can indicate |
-| --- | --- | --- |
-| Lambda errors | More than 5 errors in one 5-minute period, per monitored function | Broken dependencies, permissions, networking, or application failures |
-| Lambda throttles | More than 1 throttle in each of two 5-minute periods | Insufficient concurrency or a traffic spike |
-| Feedback queue depth | More than 50 visible messages for two 5-minute periods | Feedback processing is falling behind |
-| Feedback dead-letter queue | At least 1 visible message | A feedback job exhausted its retries and needs investigation |
-| API Gateway latency | p99 latency above 10 seconds for three 5-minute periods | Slow API integrations or downstream services |
+| Signal                     | Alarm condition                                                   | What it can indicate                                                  |
+| -------------------------- | ----------------------------------------------------------------- | --------------------------------------------------------------------- |
+| Lambda errors              | More than 5 errors in one 5-minute period, per monitored function | Broken dependencies, permissions, networking, or application failures |
+| Lambda throttles           | More than 1 throttle in each of two 5-minute periods              | Insufficient concurrency or a traffic spike                           |
+| Feedback queue depth       | More than 50 visible messages for two 5-minute periods            | Feedback processing is falling behind                                 |
+| Feedback dead-letter queue | At least 1 visible message                                        | A feedback job exhausted its retries and needs investigation          |
+| API Gateway latency        | p99 latency above 10 seconds for three 5-minute periods           | Slow API integrations or downstream services                          |
 
 The stack sets Lambda log retention to 30 days for non-production environments and 90 days when `environmentName=prod`. Separately, the VPC stack records accepted and rejected traffic in VPC Flow Logs for 30 days. Flow Logs support investigation but do not currently send an alarm by themselves.
 
@@ -555,7 +578,7 @@ For a failed standard deployment, first complete the action printed by `npm run 
 
 **Issue: Sign-up email never arrives**
 
-- Solution: Check junk/spam — Cognito's default email has limited volume. For higher volume, attach an SES identity.
+- Solution: Check junk/spam first. Cognito's default sender is limited to about 50 emails per day per account, and every signup and password reset counts; once the limit is reached, further emails are not sent until the next day. To lift the limit, send through SES with `WREN_SES_FROM_EMAIL` (see [SES Email for Cognito](./ses-email-setup.md)). If SES is already configured, check **SES console → Account dashboard** for sending pauses and the suppression list.
 
 **Issue: User is not Technical Admin**
 
@@ -612,6 +635,7 @@ Amplify → CloudFrontWaf → Observability → Api → Compute
 ```
 
 It does **not** destroy `Cicd` prerequisites, `Database`, `Cognito`, `Storage`, `Vpc`, `Config`, or either `CDKToolkit` stack. It never disables RDS deletion protection and never explicitly deletes retained RDS, S3, DynamoDB, KMS, ECR, Secrets Manager, CloudWatch Logs, or bootstrap resources.
+
 <details>
 <summary>macOS/Linux</summary>
 
@@ -660,6 +684,3 @@ If the command stops, resolve the reported CloudFormation/ownership issue and re
 A complete purge is deliberately not automated by this repository. It is irreversible and may conflict with retention, legal, backup, or incident-response requirements. Use an approved runbook with independent account/prefix verification, backups or final snapshots where required, explicit authorization to disable RDS deletion protection, controlled emptying of retained buckets/repositories, and post-deletion cost/inventory checks. Never run `cdk destroy --all` as a substitute: protected and retained resources can remain while dependent deletions fail, leaving an ambiguous partial teardown.
 
 ---
-
-
-

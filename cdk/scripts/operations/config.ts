@@ -3,6 +3,10 @@ import {
   parseAllowedEmailDomains,
 } from "../../lib/signupEmailDomains.js";
 import { parseCorsAllowedOrigins } from "../../lib/corsOrigins.js";
+import {
+  parseSesEmailConfig,
+  type SesEmailConfig,
+} from "../../lib/sesEmail.js";
 
 import {
   CACHE_WORKLOADS,
@@ -72,6 +76,15 @@ export interface DeploymentConfig {
    * S3 fallback. Empty by default.
    */
   readonly corsAllowedOrigins: readonly string[];
+  /**
+   * SES sender for Cognito email, from `WREN_SES_FROM_EMAIL` (plus optional
+   * `WREN_SES_VERIFIED_DOMAIN`, `WREN_SES_REGION`, `WREN_SES_CREATE_IDENTITY`,
+   * `WREN_SES_HOSTED_ZONE_ID`).
+   * - settings object: verify the identity, save to SSM, send through SES.
+   * - `"none"`: delete the saved settings and revert to Cognito's sender.
+   * - absent: reuse the settings saved by an earlier deploy, if any.
+   */
+  readonly sesEmail?: SesEmailConfig | "none";
   readonly adminEmail?: string;
   readonly adminAlreadyConfigured: boolean;
   readonly dryRun: boolean;
@@ -216,6 +229,41 @@ function resolveCacheEnabledWorkloadsEnv(
   return result;
 }
 
+/**
+ * Resolve WREN_SES_*. `WREN_SES_FROM_EMAIL=none` (case-insensitive) switches
+ * Cognito back to its default sender and must not be combined with the other
+ * SES variables.
+ */
+function resolveSesEmailEnv(
+  env: NodeJS.ProcessEnv,
+  dataRegion: string,
+): SesEmailConfig | "none" | undefined {
+  const fromEmail = value(env, "WREN_SES_FROM_EMAIL");
+  const verifiedDomain = value(env, "WREN_SES_VERIFIED_DOMAIN");
+  const region = value(env, "WREN_SES_REGION");
+  const createIdentity = value(env, "WREN_SES_CREATE_IDENTITY");
+  const hostedZoneId = value(env, "WREN_SES_HOSTED_ZONE_ID");
+  if (fromEmail?.toLowerCase() === "none") {
+    if ([verifiedDomain, region, createIdentity, hostedZoneId].some((v) => v !== undefined)) {
+      throw new Error(
+        "WREN_SES_FROM_EMAIL=none cannot be combined with other WREN_SES_* variables.",
+      );
+    }
+    return "none";
+  }
+  return parseSesEmailConfig(
+    { fromEmail, verifiedDomain, region, createIdentity, hostedZoneId },
+    {
+      fromEmail: "WREN_SES_FROM_EMAIL",
+      verifiedDomain: "WREN_SES_VERIFIED_DOMAIN",
+      region: "WREN_SES_REGION",
+      createIdentity: "WREN_SES_CREATE_IDENTITY",
+      hostedZoneId: "WREN_SES_HOSTED_ZONE_ID",
+    },
+    dataRegion,
+  );
+}
+
 export function parseDeploymentConfig(
   env: NodeJS.ProcessEnv = process.env,
   operation: "deploy" | "undeploy" = "deploy",
@@ -264,6 +312,7 @@ export function parseDeploymentConfig(
   const corsAllowedOrigins = parseCorsAllowedOrigins(
     value(env, "WREN_CORS_ALLOWED_ORIGINS"),
   );
+  const sesEmail = resolveSesEmailEnv(env, region);
 
   validateAccountId(expectedAccountId);
   validateRegion(region);
@@ -336,6 +385,7 @@ export function parseDeploymentConfig(
     ...(customDomain ? { customDomain } : {}),
     allowedEmailDomains,
     corsAllowedOrigins,
+    ...(sesEmail ? { sesEmail } : {}),
     ...(alarmEmail ? { alarmEmail } : {}),
     ...(adminEmail ? { adminEmail } : {}),
     adminAlreadyConfigured: parseBoolean(
@@ -388,6 +438,18 @@ export function publicDeploymentConfig(
       config.allowedEmailDomains.join(",") || "(none: signup denied)",
     alarmEmail: config.alarmEmail ?? "(none: alarms have no subscriber)",
     corsAllowedOrigins: config.corsAllowedOrigins.join(",") || "(none)",
+    sesEmail:
+      config.sesEmail === undefined
+        ? "(reuse saved, else Cognito default)"
+        : config.sesEmail === "none"
+          ? "(none: Cognito default sender)"
+          : [
+              config.sesEmail.fromEmail,
+              config.sesEmail.verifiedDomain ?? "",
+              config.sesEmail.region ?? "",
+              config.sesEmail.createIdentity ? "create" : "existing",
+              config.sesEmail.hostedZoneId ?? "",
+            ].join("|"),
     adminConfiguredOverride: config.adminAlreadyConfigured,
     dryRun: config.dryRun,
     nonInteractive: config.nonInteractive,

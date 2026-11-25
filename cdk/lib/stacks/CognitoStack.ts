@@ -6,7 +6,7 @@ import * as lambdaNodejs from "aws-cdk-lib/aws-lambda-nodejs";
 import { StringParameter } from "aws-cdk-lib/aws-ssm";
 import type { Construct } from "constructs";
 
-import { allowedEmailDomainsEnv } from "../signupEmailDomains.js";
+import { allowedEmailDomainsValue } from "../signupEmailDomainsSource.js";
 import { ssmParameterNames, type AppConfig } from "../config.js";
 
 export interface CognitoStackProps extends StackProps {
@@ -60,6 +60,27 @@ export class CognitoStack extends Stack {
       },
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
       mfa: cognito.Mfa.OPTIONAL,
+
+      // Email sender. Default: Cognito's built-in sender, capped at a low
+      // daily quota (about 50 emails/day). With `sesFromEmail` set, Cognito
+      // sends through the operator's already-verified SES identity
+      // (EmailSendingAccount=DEVELOPER) and the SES account quota applies.
+      // The identity is operator-created or lives in the retained
+      // `${prefix}-Email` stack, so removing this setting reverts the sender
+      // but never deletes the identity.
+      // See docs/ses-email-setup.md.
+      ...(config.sesEmail
+        ? {
+            email: cognito.UserPoolEmail.withSES({
+              fromEmail: config.sesEmail.fromEmail,
+              fromName: config.appName,
+              sesRegion: config.sesEmail.region ?? config.env.region,
+              ...(config.sesEmail.verifiedDomain
+                ? { sesVerifiedDomain: config.sesEmail.verifiedDomain }
+                : {}),
+            }),
+          }
+        : {}),
 
       // Verification email sent when a user signs up (contains the 6-digit code).
       userVerification: {
@@ -124,7 +145,9 @@ export class CognitoStack extends Stack {
     // -----------------------------------------------------------------------
     // Always attached so changing the list is an env change rather than adding
     // or removing the trigger. Fail closed: an empty ALLOWED_EMAIL_DOMAINS
-    // denies every new signup. `npm run deploy` refuses to run without a list.
+    // denies every new signup. `npm run deploy` refuses to run without a list
+    // and writes it to SSM; without `-c allowedEmailDomains` the list is read
+    // from that parameter at deploy time (see allowedEmailDomainsValue).
     // No VPC or database: this is a hostname check only.
     const monorepoRoot = path.join(__dirname, "../../..");
     const preSignUp = new lambdaNodejs.NodejsFunction(this, "PreSignUpFn", {
@@ -137,7 +160,7 @@ export class CognitoStack extends Stack {
       projectRoot: monorepoRoot,
       depsLockFilePath: path.join(monorepoRoot, "package-lock.json"),
       environment: {
-        ALLOWED_EMAIL_DOMAINS: allowedEmailDomainsEnv(config.allowedEmailDomains),
+        ALLOWED_EMAIL_DOMAINS: allowedEmailDomainsValue(this, config),
         NODE_OPTIONS: "--enable-source-maps",
       },
       bundling: {

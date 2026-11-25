@@ -5,6 +5,7 @@ import type { Construct } from "constructs";
 
 import { buildAmplifyCustomHeadersYaml } from "../amplifySecurityHeaders";
 import type { AppConfig } from "../config";
+import { allowedEmailDomainsValue } from "../signupEmailDomainsSource";
 
 /**
  * Props for the Amplify stack.
@@ -110,7 +111,7 @@ export class AmplifyStack extends Stack {
         { name: "VITE_COGNITO_CLIENT_ID",      value: props.cognitoClientId },
         { name: "VITE_AWS_REGION",             value: region },
         { name: "VITE_APPSYNC_URL",            value: props.appSyncGraphqlUrl },
-        { name: "VITE_ALLOWED_EMAIL_DOMAINS",  value: config.allowedEmailDomains.join(",") },
+        { name: "VITE_ALLOWED_EMAIL_DOMAINS",  value: allowedEmailDomainsValue(this, config) },
         { name: "NODE_VERSION",                value: "22" },
       ],
       // SPA rewrite: all unmatched paths → index.html.

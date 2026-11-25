@@ -5,6 +5,7 @@ import { applyStandardTags } from "../lib/tags.js";
 import { ConfigStack } from "../lib/stacks/ConfigStack.js";
 import { VpcStack } from "../lib/stacks/VpcStack.js";
 import { CognitoStack } from "../lib/stacks/CognitoStack.js";
+import { EmailStack } from "../lib/stacks/EmailStack.js";
 import { DatabaseStack } from "../lib/stacks/DatabaseStack.js";
 import { StorageStack } from "../lib/stacks/StorageStack.js";
 import { ApiStack } from "../lib/stacks/ApiStack.js";
@@ -129,6 +130,20 @@ const cognitoStack = new CognitoStack(app, stackName(config, "Cognito"), {
   env: config.env,
   config,
 });
+
+// Optional SES domain identity for Cognito email (see docs/ses-email-setup.md).
+// Synthesized only while `sesCreateIdentity=true`, so leaving the setting off
+// never touches (or deletes) an identity created earlier. Cognito references
+// the identity by ARN, not a cross-stack export; the dependency only orders a
+// direct `cdk deploy` of Cognito after it.
+if (config.sesEmail?.createIdentity) {
+  const emailStack = new EmailStack(app, stackName(config, "Email"), {
+    env: config.env,
+    config,
+    sesEmail: config.sesEmail,
+  });
+  cognitoStack.addDependency(emailStack);
+}
 
 // Compute stack - Lambda functions (depends on VPC, Database, Storage, Cognito)
 const computeStack = new ComputeStack(app, stackName(config, "Compute"), {

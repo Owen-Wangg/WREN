@@ -146,6 +146,26 @@ describe("AmplifyStack custom domain", () => {
       ]),
     });
   });
+
+  it("reads VITE_ALLOWED_EMAIL_DOMAINS from SSM when no allowlist context is given", () => {
+    const config = testConfig();
+    const stack = new AmplifyStack(new App(), "Amplify", baseProps(config));
+    const template = Template.fromStack(stack);
+    const params = template.findParameters("*", {
+      Type: "AWS::SSM::Parameter::Value<String>",
+      Default: "/wren-test/auth/allowed-email-domains",
+    });
+    const [paramId] = Object.keys(params);
+    expect(paramId).toBeDefined();
+    template.hasResourceProperties("AWS::Amplify::App", {
+      EnvironmentVariables: Match.arrayWith([
+        Match.objectLike({
+          Name: "VITE_ALLOWED_EMAIL_DOMAINS",
+          Value: { Ref: paramId },
+        }),
+      ]),
+    });
+  });
 });
 
 describe("AmplifyStack security headers", () => {

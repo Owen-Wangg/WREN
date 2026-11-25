@@ -8,6 +8,7 @@ import {
   type LambdaConcurrencyConfig,
 } from "./lambdaConcurrency.js";
 import { parseCorsAllowedOrigins } from "./corsOrigins.js";
+import { parseSesEmailConfig, type SesEmailConfig } from "./sesEmail.js";
 
 /**
  * Single-source defaults for the CDK application.
@@ -209,6 +210,14 @@ export interface AppConfig {
    * `-c corsAllowedOrigins=https://a.example,https://b.example`.
    */
   readonly corsAllowedOrigins: readonly string[];
+  /**
+   * Optional SES sender for Cognito email. Absent by default, in which case
+   * Cognito uses its built-in sender and its low daily quota. Set with
+   * `-c sesFromEmail=...` (plus optional `sesVerifiedDomain` / `sesRegion`).
+   * The identity is either pre-created by the operator or, with
+   * `-c sesCreateIdentity=true`, created by the `${prefix}-Email` stack.
+   */
+  readonly sesEmail?: SesEmailConfig;
   /** Account/region passed to every stack. */
   readonly env: Required<Pick<Environment, "region">> & Environment;
 }
@@ -307,6 +316,11 @@ function resolveCacheEnabledWorkloads(
  *   - `stackPrefix`     -> defaults to `${projectName}-${environmentName}`
  *   - `corsAllowedOrigins` -> extra exact CORS origins, comma-separated
  *   - `allowedEmailDomains` -> exact signup email hostnames, comma-separated
+ *   - `sesFromEmail`    -> optional SES sender for Cognito email; absent keeps Cognito's default sender
+ *   - `sesVerifiedDomain` -> optional; set when the SES identity is the sender's domain
+ *   - `sesRegion`       -> optional SES Region; defaults to `region`
+ *   - `sesCreateIdentity` -> `true` to create the SES domain identity in the `${prefix}-Email` stack
+ *   - `sesHostedZoneId` -> optional Route 53 zone for the domain; DKIM records are written to it
  *
  * Override at synth/deploy time, e.g.:
  *   cdk synth -c appName="My Coach" -c environmentName=prod
@@ -357,7 +371,6 @@ export function resolveAppConfig(app: App): AppConfig {
   const corsAllowedOrigins = parseCorsAllowedOrigins(
     readContext(app, "corsAllowedOrigins"),
   );
-
   // Default at-rest location for the application data plane (REQ 46.x).
   // Resolve only from explicit `region` context and otherwise use
   // `ca-central-1`; deliberately do NOT read CDK_DEFAULT_REGION, so an ambient
@@ -365,6 +378,24 @@ export function resolveAppConfig(app: App): AppConfig {
   // constrain Bedrock cross-Region inference, global edge traffic, or physical
   // network transit. Override the data-plane Region with `-c region=...`.
   const region = readContext(app, "region") ?? DEFAULT_REGION;
+
+  const sesEmail = parseSesEmailConfig(
+    {
+      fromEmail: readContext(app, "sesFromEmail"),
+      verifiedDomain: readContext(app, "sesVerifiedDomain"),
+      region: readContext(app, "sesRegion"),
+      createIdentity: readContext(app, "sesCreateIdentity"),
+      hostedZoneId: readContext(app, "sesHostedZoneId"),
+    },
+    {
+      fromEmail: "sesFromEmail",
+      verifiedDomain: "sesVerifiedDomain",
+      region: "sesRegion",
+      createIdentity: "sesCreateIdentity",
+      hostedZoneId: "sesHostedZoneId",
+    },
+    region,
+  );
 
   return {
     appName,
@@ -386,6 +417,7 @@ export function resolveAppConfig(app: App): AppConfig {
     ...(customDomain ? { customDomain } : {}),
     allowedEmailDomains,
     corsAllowedOrigins,
+    ...(sesEmail ? { sesEmail } : {}),
     env: {
       account: process.env.CDK_DEFAULT_ACCOUNT,
       region,
@@ -491,6 +523,26 @@ export const ssmParameterNames = {
   technicalAdminBootstrapSubject: (config: {
     readonly stackPrefix: string;
   }): string => `/${config.stackPrefix}/auth/technical-admin-bootstrap-subject`,
+  /**
+   * Comma-separated exact signup email hostnames for the PreSignUp trigger.
+   * Written by the deploy workflow (not CloudFormation). When
+   * `-c allowedEmailDomains` is absent, the Cognito and Amplify stacks resolve
+   * this parameter at deploy time, so a direct `cdk deploy` keeps the deployed
+   * allowlist instead of resetting it to deny-all.
+   */
+  allowedEmailDomains: (config: {
+    readonly stackPrefix: string;
+  }): string => `/${config.stackPrefix}/auth/allowed-email-domains`,
+  /**
+   * JSON-encoded SES sender settings ({@link SesEmailConfig}) for Cognito
+   * email. Written by the deploy workflow (not CloudFormation) when
+   * `WREN_SES_FROM_EMAIL` is set, so a later `npm run deploy` without the
+   * variable keeps SES instead of reverting to Cognito's default sender.
+   * Deleted by `WREN_SES_FROM_EMAIL=none`.
+   */
+  sesEmail: (config: {
+    readonly stackPrefix: string;
+  }): string => `/${config.stackPrefix}/auth/ses-email`,
   /**
    * Exact Cognito `sub` of the first (bootstrap) TechnicalAdmin, retained as the
    * permanent source of truth for the first-admin demotion guard. Unlike

@@ -15,6 +15,12 @@ import {
 import { CicdStack } from "../../lib/stacks/CicdStack.js";
 import { ssmParameterNames } from "../../lib/config.js";
 import type { DeploymentConfig } from "./config.js";
+import {
+  parseSesEmailConfig,
+  sesIdentityName,
+  type RawSesEmailSettings,
+  type SesEmailConfig,
+} from "../../lib/sesEmail.js";
 import { DeploymentDiscovery } from "./discovery.js";
 import { ActionRequiredError } from "./errors.js";
 import { DEPLOY_STAGES } from "./plan.js";
@@ -173,6 +179,7 @@ export function cdkContextArgs(
   enableCicd: boolean,
   technicalAdminBootstrapSubject?: string,
   auditPseudonymSaltOwnership: "managed" | "external" = "managed",
+  sesEmail?: SesEmailConfig,
 ): readonly string[] {
   return [
     "-c", `appName=${config.appName}`,
@@ -202,7 +209,81 @@ export function cdkContextArgs(
     ...(technicalAdminBootstrapSubject
       ? ["-c", `technicalAdminBootstrapSubject=${technicalAdminBootstrapSubject}`]
       : []),
+    ...(sesEmail ? ["-c", `sesFromEmail=${sesEmail.fromEmail}`] : []),
+    ...(sesEmail?.verifiedDomain ? ["-c", `sesVerifiedDomain=${sesEmail.verifiedDomain}`] : []),
+    ...(sesEmail?.region ? ["-c", `sesRegion=${sesEmail.region}`] : []),
+    ...(sesEmail?.createIdentity ? ["-c", "sesCreateIdentity=true"] : []),
+    ...(sesEmail?.hostedZoneId ? ["-c", `sesHostedZoneId=${sesEmail.hostedZoneId}`] : []),
   ];
+}
+
+interface SesEmailIdentityResponse {
+  readonly IdentityType?: string;
+  readonly VerifiedForSendingStatus?: boolean;
+  readonly VerificationStatus?: string;
+  readonly DkimAttributes?: { readonly Status?: string; readonly Tokens?: readonly string[] };
+}
+
+interface SesAccountResponse {
+  readonly ProductionAccessEnabled?: boolean;
+  readonly SendingEnabled?: boolean;
+  readonly SendQuota?: { readonly Max24HourSend?: number };
+}
+
+/**
+ * Check that Cognito can send through the SES identity before the Cognito
+ * stack is updated. CloudFormation rejects an unverified identity, and an
+ * account still in the SES sandbox can only email verified addresses, which
+ * would block signups for everyone. Each failure is an action-required pause
+ * with the exact next step. Read-only: never creates or changes SES resources.
+ */
+export async function verifySesEmailIdentity(
+  aws: Pick<AwsCli, "tryJson" | "json">,
+  ses: SesEmailConfig,
+  defaultRegion: string,
+): Promise<void> {
+  const region = ses.region ?? defaultRegion;
+  const identity = sesIdentityName(ses);
+  const found = await aws.tryJson<SesEmailIdentityResponse>(
+    ["sesv2", "get-email-identity", "--email-identity", identity],
+    region,
+  );
+  if (!found) {
+    throw new ActionRequiredError(
+      `SES identity ${identity} does not exist in ${region}. Create it with ` +
+      `\`aws sesv2 create-email-identity --email-identity ${identity} --region ${region}\` ` +
+      "(or SES console -> Verified identities -> Create identity), complete verification, then rerun npm run deploy. " +
+      "See docs/ses-email-setup.md.",
+    );
+  }
+  if (found.VerifiedForSendingStatus !== true) {
+    const tokens = found.DkimAttributes?.Tokens ?? [];
+    const records = found.IdentityType === "DOMAIN" && tokens.length > 0
+      ? " Add these DNS CNAME records at your DNS provider: " +
+        tokens.map((token) => `${token}._domainkey.${identity} -> ${token}.dkim.amazonses.com`).join("; ") + "."
+      : found.IdentityType === "EMAIL_ADDRESS"
+        ? ` Open the verification link AWS emailed to ${identity}.`
+        : "";
+    throw new ActionRequiredError(
+      `SES identity ${identity} in ${region} is not verified yet ` +
+      `(status ${found.VerificationStatus ?? "unknown"}, DKIM ${found.DkimAttributes?.Status ?? "unknown"}).` +
+      `${records} Rerun npm run deploy once SES shows it as Verified.`,
+    );
+  }
+  const account = await aws.json<SesAccountResponse>(["sesv2", "get-account"], region);
+  if (account.ProductionAccessEnabled !== true) {
+    throw new ActionRequiredError(
+      `The SES account in ${region} is still in the sandbox, so Cognito could only email verified addresses and new users ` +
+      "could not sign up. Request production access (SES console -> Account dashboard -> Request production access), " +
+      "then rerun npm run deploy. To keep Cognito's default sender meanwhile, unset WREN_SES_FROM_EMAIL or set it to none.",
+    );
+  }
+  if (account.SendingEnabled === false) {
+    throw new ActionRequiredError(`SES sending is paused for the account in ${region}; resolve it in the SES console, then rerun npm run deploy.`);
+  }
+  console.log(
+    `[wren] SES identity ${identity} (${region}) verified; 24-hour send quota ${account.SendQuota?.Max24HourSend ?? "unknown"}.`,
+  );
 }
 
 /**
@@ -730,6 +811,8 @@ export class DeployWorkflow {
   private store!: CheckpointStore;
   private accountId = "";
   private auditPseudonymSaltOwnership: "managed" | "external" = "managed";
+  /** Effective SES sender for this run; set by resolveSesEmail. */
+  private sesEmail?: SesEmailConfig;
 
   public constructor(
     private readonly config: DeploymentConfig,
@@ -788,7 +871,11 @@ export class DeployWorkflow {
       await this.stage("bootstrap-us-east-1", () => this.ensureBootstrap("us-east-1"));
       await this.stage("prerequisites", () => this.deployPrerequisites());
       await this.stage("feedback-image", () => this.publishFeedbackImage());
-      await this.stage("foundations", () => this.deployConcerns(FOUNDATION_CONCERNS));
+      await this.stage("foundations", async () => {
+        await this.publishAllowedEmailDomains();
+        await this.resolveSesEmail(true);
+        await this.deployConcerns(FOUNDATION_CONCERNS);
+      });
       await this.stage("application", () => this.deployConcerns(APPLICATION_CONCERNS));
       await this.stage("amplify", () => this.deployAmplify());
       await this.stage("administrator", () => this.configureAdministrator());
@@ -829,6 +916,7 @@ export class DeployWorkflow {
     for (const stack of stacks) {
       console.log(`[wren] ${stack.stackName}: ${stack.status ?? "ABSENT"} (${stack.disposition})`);
     }
+    await this.resolveSesEmail(false);
     const tag = sourceTag(this.checkpoint, this.config.engineImageTag);
     await this.cdk(["synth", ...this.context(tag, false)], false);
     console.log(`[wren] Planned stages: ${DEPLOY_STAGES.join(" -> ")}`);
@@ -1080,6 +1168,143 @@ export class DeployWorkflow {
     if (!digest) throw new Error(`ECR did not return a digest for ${repositoryName}:${tag}.`);
     this.checkpoint = withImage(this.checkpoint, tag, digest, sha);
     this.store.save(this.checkpoint);
+  }
+
+  /**
+   * Persist the signup allowlist outside the Cognito template. A direct
+   * `cdk deploy` without `-c allowedEmailDomains` resolves this parameter at
+   * deploy time instead of resetting the PreSignUp Lambda to deny-all.
+   * parseDeploymentConfig guarantees a non-empty list for deploys.
+   */
+  private async publishAllowedEmailDomains(): Promise<void> {
+    await this.aws.command([
+      "ssm", "put-parameter",
+      "--name", ssmParameterNames.allowedEmailDomains(this.config),
+      "--type", "String",
+      "--value", this.config.allowedEmailDomains.join(","),
+      "--overwrite",
+    ]);
+  }
+
+  /**
+   * Decide the Cognito email sender for this run.
+   *
+   * - WREN_SES_FROM_EMAIL set: verify the identity, then (when `persist`) save
+   *   it to SSM so later deploys keep SES without the variable.
+   * - WREN_SES_FROM_EMAIL=none: use Cognito's default sender and (when
+   *   `persist`) delete the saved settings.
+   * - Unset: reuse the saved settings if present (re-verified), else default.
+   *
+   * `persist=false` (dry run) only reads.
+   */
+  private async resolveSesEmail(persist: boolean): Promise<void> {
+    const parameterName = ssmParameterNames.sesEmail(this.config);
+    this.sesEmail = undefined;
+
+    if (this.config.sesEmail === "none") {
+      if (persist) {
+        const saved = await this.aws.tryJson<ParameterResponse>(["ssm", "get-parameter", "--name", parameterName]);
+        if (saved?.Parameter?.Value !== undefined) {
+          await this.aws.command(["ssm", "delete-parameter", "--name", parameterName]);
+        }
+      }
+      console.log("[wren] Cognito email: default Cognito sender (WREN_SES_FROM_EMAIL=none; about 50 emails/day).");
+      return;
+    }
+
+    let settings = this.config.sesEmail;
+    if (settings === undefined) {
+      const saved = await this.aws.tryJson<ParameterResponse>(["ssm", "get-parameter", "--name", parameterName]);
+      const raw = saved?.Parameter?.Value;
+      if (raw) {
+        let parsed: RawSesEmailSettings;
+        try {
+          parsed = JSON.parse(raw) as RawSesEmailSettings;
+        } catch {
+          throw new Error(`SSM parameter ${parameterName} is not valid JSON; set WREN_SES_FROM_EMAIL to rewrite it, or =none to delete it.`);
+        }
+        settings = parseSesEmailConfig(parsed, {
+          fromEmail: `${parameterName} fromEmail`,
+          verifiedDomain: `${parameterName} verifiedDomain`,
+          region: `${parameterName} region`,
+          createIdentity: `${parameterName} createIdentity`,
+          hostedZoneId: `${parameterName} hostedZoneId`,
+        }, this.config.region);
+        if (settings) console.log(`[wren] Reusing saved SES sender ${settings.fromEmail} from ${parameterName}.`);
+      }
+    }
+
+    if (settings === undefined) {
+      console.log("[wren] Cognito email: default Cognito sender (about 50 emails/day). Set WREN_SES_FROM_EMAIL to use SES.");
+      return;
+    }
+
+    const save = async (): Promise<void> => {
+      if (!persist || this.config.sesEmail === undefined) return;
+      await this.aws.command([
+        "ssm", "put-parameter",
+        "--name", parameterName,
+        "--type", "String",
+        "--value", JSON.stringify(settings),
+        "--overwrite",
+      ]);
+    };
+
+    if (settings.createIdentity) {
+      if (!persist) {
+        console.log(`[wren] DRY RUN: would deploy ${this.config.stackPrefix}-Email to create SES identity ${sesIdentityName(settings)}.`);
+        this.sesEmail = settings;
+        return;
+      }
+      if (settings.hostedZoneId) await this.assertSesHostedZone(settings);
+      // The Email stack is synthesized from the SES context, so expose the
+      // settings to this.context() before deploying it.
+      this.sesEmail = settings;
+      const tag = imageDeployRef(this.checkpoint, this.config.engineImageTag);
+      await this.deployStacks([`${this.config.stackPrefix}-Email`], tag, false);
+      // Save now so a rerun after the verification pause keeps the setting
+      // even if WREN_SES_* is no longer exported.
+      await save();
+      if (settings.hostedZoneId) await this.waitForSesVerification(settings);
+    }
+
+    await verifySesEmailIdentity(this.aws, settings, this.config.region);
+    await save();
+    this.sesEmail = settings;
+    console.log(`[wren] Cognito email: SES sender ${settings.fromEmail}.`);
+  }
+
+  /** The Route 53 zone must be public and named exactly the SES domain. */
+  private async assertSesHostedZone(settings: SesEmailConfig): Promise<void> {
+    const zone = await this.aws.tryJson<{
+      readonly HostedZone?: { readonly Name?: string; readonly Config?: { readonly PrivateZone?: boolean } };
+    }>(["route53", "get-hosted-zone", "--id", settings.hostedZoneId ?? ""]);
+    const name = zone?.HostedZone?.Name?.replace(/\.$/, "");
+    if (!zone || name === undefined) {
+      throw new ActionRequiredError(
+        `Route 53 hosted zone ${settings.hostedZoneId} was not found in this account. Check WREN_SES_HOSTED_ZONE_ID, or unset it to add the DKIM records yourself.`,
+      );
+    }
+    if (zone.HostedZone?.Config?.PrivateZone === true || name !== settings.verifiedDomain) {
+      throw new ActionRequiredError(
+        `Route 53 hosted zone ${settings.hostedZoneId} is ${name}${zone.HostedZone?.Config?.PrivateZone ? " (private)" : ""}; ` +
+        `WREN_SES_HOSTED_ZONE_ID must be the public zone named exactly ${settings.verifiedDomain}.`,
+      );
+    }
+  }
+
+  /** DKIM records in Route 53 usually verify within minutes; wait up to 10. */
+  private async waitForSesVerification(settings: SesEmailConfig): Promise<void> {
+    const region = settings.region ?? this.config.region;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const identity = await this.aws.tryJson<{ readonly VerifiedForSendingStatus?: boolean }>(
+        ["sesv2", "get-email-identity", "--email-identity", sesIdentityName(settings)],
+        region,
+      );
+      if (identity?.VerifiedForSendingStatus === true) return;
+      console.log(`[wren] Waiting for SES to verify ${sesIdentityName(settings)} (${attempt + 1}/20)...`);
+      await new Promise((resolve) => setTimeout(resolve, 30_000));
+    }
   }
 
   private async deployConcerns(concerns: readonly string[]): Promise<void> {
@@ -1440,6 +1665,7 @@ export class DeployWorkflow {
       enableCicd,
       subject,
       this.auditPseudonymSaltOwnership,
+      this.sesEmail,
     );
   }
 

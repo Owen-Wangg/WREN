@@ -79,7 +79,7 @@ describe("CognitoStack PreSignUp email-domain allowlist", () => {
     return Template.fromStack(stack);
   }
 
-  it("always attaches a PreSignUp Lambda; with no context its empty allowlist denies signup", () => {
+  it("always attaches a PreSignUp Lambda; with no context it reads the allowlist from SSM", () => {
     const template = synth();
     template.hasResourceProperties("AWS::Cognito::UserPool", {
       LambdaConfig: Match.objectLike({
@@ -88,8 +88,16 @@ describe("CognitoStack PreSignUp email-domain allowlist", () => {
     });
     template.resourceCountIs("AWS::Lambda::Function", 1);
     const fns = Object.values(template.findResources("AWS::Lambda::Function"));
-    const env = fns[0]?.Properties?.Environment?.Variables as Record<string, string>;
-    expect(env.ALLOWED_EMAIL_DOMAINS).toBe("");
+    const env = fns[0]?.Properties?.Environment?.Variables as Record<string, unknown>;
+    // A direct `cdk deploy` without -c must not reset the list to deny-all.
+    expect(env.ALLOWED_EMAIL_DOMAINS).not.toBe("");
+    const params = template.findParameters("*", {
+      Type: "AWS::SSM::Parameter::Value<String>",
+      Default: "/wren-test/auth/allowed-email-domains",
+    });
+    const [paramId] = Object.keys(params);
+    expect(paramId).toBeDefined();
+    expect(env.ALLOWED_EMAIL_DOMAINS).toEqual({ Ref: paramId });
   });
 
   it("passes configured exact domains to the PreSignUp Lambda", () => {
