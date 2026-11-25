@@ -70,8 +70,12 @@ function stable(value: unknown): unknown {
 }
 
 export function configFingerprint(config: DeploymentConfig): string {
+  // SES settings are excluded: they are saved to SSM and reused, so a rerun
+  // after an SES pause legitimately omits WREN_SES_* (or switches to =none).
+  // resolveSesEmail re-reads and re-verifies them on every run instead.
+  const { sesEmail: _sesEmail, ...fingerprinted } = publicDeploymentConfig(config);
   return createHash("sha256")
-    .update(JSON.stringify(stable(publicDeploymentConfig(config))))
+    .update(JSON.stringify(stable(fingerprinted)))
     .digest("hex");
 }
 

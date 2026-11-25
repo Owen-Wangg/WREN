@@ -224,6 +224,89 @@ interface SesEmailIdentityResponse {
   readonly DkimAttributes?: { readonly Status?: string; readonly Tokens?: readonly string[] };
 }
 
+/**
+ * Appended to every SES pause. Unsetting WREN_SES_FROM_EMAIL is NOT enough:
+ * the deploy would reuse the settings saved in SSM and pause again.
+ */
+const SES_FALLBACK_HINT =
+  "To deploy on Cognito's default sender meanwhile, rerun with WREN_SES_FROM_EMAIL=none " +
+  "(unsetting it reuses the saved SES settings).";
+
+/**
+ * The SES settings a run should use, read-only: `WREN_SES_*` when set (if
+ * `useEnv`), else the settings saved in SSM by an earlier deploy, else none.
+ * `WREN_SES_FROM_EMAIL=none` yields none. Never verifies or writes anything.
+ */
+export async function loadSesEmailSettings(
+  aws: Pick<AwsCli, "tryJson">,
+  config: DeploymentConfig,
+  options: { readonly useEnv: boolean } = { useEnv: true },
+): Promise<SesEmailConfig | undefined> {
+  if (options.useEnv) {
+    if (config.sesEmail === "none") return undefined;
+    if (config.sesEmail !== undefined) return config.sesEmail;
+  }
+  const parameterName = ssmParameterNames.sesEmail(config);
+  const saved = await aws.tryJson<ParameterResponse>(["ssm", "get-parameter", "--name", parameterName]);
+  const raw = saved?.Parameter?.Value;
+  if (!raw) return undefined;
+  let parsed: RawSesEmailSettings;
+  try {
+    parsed = JSON.parse(raw) as RawSesEmailSettings;
+  } catch {
+    throw new Error(`SSM parameter ${parameterName} is not valid JSON; set WREN_SES_FROM_EMAIL to rewrite it, or =none to delete it.`);
+  }
+  return parseSesEmailConfig(parsed, {
+    fromEmail: `${parameterName} fromEmail`,
+    verifiedDomain: `${parameterName} verifiedDomain`,
+    region: `${parameterName} region`,
+    createIdentity: `${parameterName} createIdentity`,
+    hostedZoneId: `${parameterName} hostedZoneId`,
+  }, config.region);
+}
+
+/**
+ * Before deploying `${prefix}-Email`: the stack must be in a deployable state,
+ * and the SES identity must not already exist outside it. CloudFormation
+ * cannot adopt an existing identity, so creating one that a person (or an
+ * earlier, deleted Email stack) left behind would fail and roll back.
+ */
+export async function assertEmailStackDeployable(
+  deps: {
+    readonly aws: Pick<AwsCli, "tryJson">;
+    readonly discovery: Pick<DeploymentDiscovery, "stack" | "stackResources">;
+  },
+  stackName: string,
+  settings: SesEmailConfig,
+  region: string,
+): Promise<void> {
+  const stack = await deps.discovery.stack(stackName);
+  if (stack.disposition === "in-progress" || stack.disposition === "blocked") {
+    throw new ActionRequiredError(
+      `${stackName} is ${stack.status}; inspect CloudFormation events and resolve it before rerunning. ${SES_FALLBACK_HINT}`,
+    );
+  }
+  const identity = sesIdentityName(settings);
+  const existing = await deps.aws.tryJson<SesEmailIdentityResponse>(
+    ["sesv2", "get-email-identity", "--email-identity", identity],
+    region,
+  );
+  if (!existing) return;
+  const resources = stack.disposition === "absent" ? [] : await deps.discovery.stackResources(stackName);
+  const owned = resources.some((resource) =>
+    resource.type === "AWS::SES::EmailIdentity" &&
+    resource.physicalId?.toLowerCase() === identity.toLowerCase(),
+  );
+  if (!owned) {
+    throw new ActionRequiredError(
+      `SES identity ${identity} already exists in ${region} but is not managed by ${stackName} ` +
+      "(it was created by hand, or kept from an earlier Email stack). CloudFormation cannot adopt it. " +
+      "Use it as an existing identity: rerun with WREN_SES_FROM_EMAIL and WREN_SES_VERIFIED_DOMAIN set and " +
+      "WREN_SES_CREATE_IDENTITY=false (and WREN_SES_HOSTED_ZONE_ID unset).",
+    );
+  }
+}
+
 interface SesAccountResponse {
   readonly ProductionAccessEnabled?: boolean;
   readonly SendingEnabled?: boolean;
@@ -249,11 +332,15 @@ export async function verifySesEmailIdentity(
     region,
   );
   if (!found) {
+    const domainHint = ses.verifiedDomain === undefined
+      ? ` If you verified the domain ${ses.fromEmail.split("@").pop()} rather than this address, set WREN_SES_VERIFIED_DOMAIN to it.`
+      : "";
     throw new ActionRequiredError(
-      `SES identity ${identity} does not exist in ${region}. Create it with ` +
+      `SES identity ${identity} does not exist in ${region}.${domainHint} Otherwise create it with ` +
       `\`aws sesv2 create-email-identity --email-identity ${identity} --region ${region}\` ` +
-      "(or SES console -> Verified identities -> Create identity), complete verification, then rerun npm run deploy. " +
-      "See docs/ses-email-setup.md.",
+      "(or SES console -> Verified identities -> Create identity), or let WREN create a domain identity with " +
+      "WREN_SES_CREATE_IDENTITY=true. Complete verification, then rerun npm run deploy. " +
+      `${SES_FALLBACK_HINT} See docs/ses-email-setup.md.`,
     );
   }
   if (found.VerifiedForSendingStatus !== true) {
@@ -267,7 +354,7 @@ export async function verifySesEmailIdentity(
     throw new ActionRequiredError(
       `SES identity ${identity} in ${region} is not verified yet ` +
       `(status ${found.VerificationStatus ?? "unknown"}, DKIM ${found.DkimAttributes?.Status ?? "unknown"}).` +
-      `${records} Rerun npm run deploy once SES shows it as Verified.`,
+      `${records} Rerun npm run deploy once SES shows it as Verified. ${SES_FALLBACK_HINT}`,
     );
   }
   const account = await aws.json<SesAccountResponse>(["sesv2", "get-account"], region);
@@ -275,11 +362,13 @@ export async function verifySesEmailIdentity(
     throw new ActionRequiredError(
       `The SES account in ${region} is still in the sandbox, so Cognito could only email verified addresses and new users ` +
       "could not sign up. Request production access (SES console -> Account dashboard -> Request production access), " +
-      "then rerun npm run deploy. To keep Cognito's default sender meanwhile, unset WREN_SES_FROM_EMAIL or set it to none.",
+      `then rerun npm run deploy. ${SES_FALLBACK_HINT}`,
     );
   }
   if (account.SendingEnabled === false) {
-    throw new ActionRequiredError(`SES sending is paused for the account in ${region}; resolve it in the SES console, then rerun npm run deploy.`);
+    throw new ActionRequiredError(
+      `SES sending is paused for the account in ${region}; resolve it in the SES console, then rerun npm run deploy. ${SES_FALLBACK_HINT}`,
+    );
   }
   console.log(
     `[wren] SES identity ${identity} (${region}) verified; 24-hour send quota ${account.SendQuota?.Max24HourSend ?? "unknown"}.`,
@@ -1212,26 +1301,9 @@ export class DeployWorkflow {
       return;
     }
 
-    let settings = this.config.sesEmail;
-    if (settings === undefined) {
-      const saved = await this.aws.tryJson<ParameterResponse>(["ssm", "get-parameter", "--name", parameterName]);
-      const raw = saved?.Parameter?.Value;
-      if (raw) {
-        let parsed: RawSesEmailSettings;
-        try {
-          parsed = JSON.parse(raw) as RawSesEmailSettings;
-        } catch {
-          throw new Error(`SSM parameter ${parameterName} is not valid JSON; set WREN_SES_FROM_EMAIL to rewrite it, or =none to delete it.`);
-        }
-        settings = parseSesEmailConfig(parsed, {
-          fromEmail: `${parameterName} fromEmail`,
-          verifiedDomain: `${parameterName} verifiedDomain`,
-          region: `${parameterName} region`,
-          createIdentity: `${parameterName} createIdentity`,
-          hostedZoneId: `${parameterName} hostedZoneId`,
-        }, this.config.region);
-        if (settings) console.log(`[wren] Reusing saved SES sender ${settings.fromEmail} from ${parameterName}.`);
-      }
+    const settings = await loadSesEmailSettings(this.aws, this.config);
+    if (settings !== undefined && this.config.sesEmail === undefined) {
+      console.log(`[wren] Reusing saved SES sender ${settings.fromEmail} from ${parameterName}.`);
     }
 
     if (settings === undefined) {
@@ -1257,15 +1329,35 @@ export class DeployWorkflow {
         return;
       }
       if (settings.hostedZoneId) await this.assertSesHostedZone(settings);
+      const emailStackName = `${this.config.stackPrefix}-Email`;
+      await assertEmailStackDeployable(
+        { aws: this.aws, discovery: this.discovery },
+        emailStackName,
+        settings,
+        settings.region ?? this.config.region,
+      );
       // The Email stack is synthesized from the SES context, so expose the
       // settings to this.context() before deploying it.
       this.sesEmail = settings;
       const tag = imageDeployRef(this.checkpoint, this.config.engineImageTag);
-      await this.deployStacks([`${this.config.stackPrefix}-Email`], tag, false);
+      await this.deployStacks([emailStackName], tag, false);
       // Save now so a rerun after the verification pause keeps the setting
       // even if WREN_SES_* is no longer exported.
       await save();
       if (settings.hostedZoneId) await this.waitForSesVerification(settings);
+    }
+
+    if (!persist) {
+      // Dry run: report an unverified identity or sandbox account, but keep
+      // going so the rest of the plan still synthesizes.
+      try {
+        await verifySesEmailIdentity(this.aws, settings, this.config.region);
+      } catch (error) {
+        if (!(error instanceof ActionRequiredError)) throw error;
+        console.warn(`[wren] DRY RUN: a real deploy would pause here: ${error.message}`);
+      }
+      this.sesEmail = settings;
+      return;
     }
 
     await verifySesEmailIdentity(this.aws, settings, this.config.region);
@@ -1463,6 +1555,14 @@ export class DeployWorkflow {
   public async disarmAdministratorBootstrap(): Promise<void> {
     await this.resolveAuditPseudonymSaltOwnership();
     const tag = await this.deployedFeedbackEngineImageRef();
+    // `cdk deploy Compute` also redeploys its upstream Cognito stack, so pass
+    // the SES settings the last deploy saved; without them Cognito would
+    // silently revert to its default sender. WREN_SES_* is ignored here: new
+    // SES settings are applied (and verified) only by `npm run deploy`.
+    this.sesEmail = await loadSesEmailSettings(this.aws, this.config, { useEnv: false });
+    if (this.config.sesEmail !== undefined) {
+      console.warn("[wren] WREN_SES_* is ignored by disarm; it keeps the SES settings saved by the last deploy. Run npm run deploy to change them.");
+    }
     await disarmTechnicalAdminBootstrap({
       aws: this.aws,
       bootstrapParameter: ssmParameterNames.technicalAdminBootstrapSubject(this.config),

@@ -54,6 +54,9 @@ const APPLICATION_CONCERNS = [
   "Vpc",
   "Storage",
   "Cognito",
+  // Optional SES identity stack. Inventoried for the retained manifest only;
+  // it is not in SAFE_UNDEPLOY_ORDER, so undeploy never destroys it.
+  "Email",
   "Database",
   "Compute",
   "Api",
@@ -62,8 +65,9 @@ const APPLICATION_CONCERNS = [
   "CloudFrontWaf",
 ] as const;
 
-const RETAINED_CONCERNS = new Set(["Cicd", "Config", "Vpc", "Storage", "Cognito", "Database", "CDKToolkit"]);
+const RETAINED_CONCERNS = new Set(["Cicd", "Config", "Vpc", "Storage", "Cognito", "Email", "Database", "CDKToolkit"]);
 const RETAINED_RESOURCE_TYPES = new Set([
+  "AWS::SES::EmailIdentity",
   "AWS::RDS::DBInstance",
   "AWS::RDS::DBCluster",
   "AWS::S3::Bucket",

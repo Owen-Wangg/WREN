@@ -438,6 +438,8 @@ export function publicDeploymentConfig(
       config.allowedEmailDomains.join(",") || "(none: signup denied)",
     alarmEmail: config.alarmEmail ?? "(none: alarms have no subscriber)",
     corsAllowedOrigins: config.corsAllowedOrigins.join(",") || "(none)",
+    // Shown in the summary but excluded from the checkpoint fingerprint
+    // (see configFingerprint): the settings are saved to SSM and reused.
     sesEmail:
       config.sesEmail === undefined
         ? "(reuse saved, else Cognito default)"

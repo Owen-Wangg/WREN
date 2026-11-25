@@ -115,6 +115,8 @@ export class DeploymentDiscovery {
       "Vpc",
       "Storage",
       "Cognito",
+      // Optional: present only when WREN created the SES identity.
+      "Email",
       "Database",
       "Compute",
       "Api",

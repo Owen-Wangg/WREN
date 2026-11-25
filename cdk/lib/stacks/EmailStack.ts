@@ -16,9 +16,10 @@ export interface EmailStackProps extends StackProps {
  * `${prefix}-Email` — the SES domain identity Cognito sends through.
  *
  * Only synthesized while `sesCreateIdentity=true` (see bin/wren.ts), so a
- * deploy without the setting never touches it. The identity is RETAINED on
- * stack deletion and on replacement (for example a domain change), so it is
- * never deleted by CloudFormation; remove it in the SES console if unwanted.
+ * deploy without the setting never touches it. The identity and its DKIM
+ * records are RETAINED on stack deletion and on replacement (for example a
+ * domain change), so CloudFormation never deletes them; remove them in the
+ * SES and Route 53 consoles if unwanted.
  *
  * With `sesHostedZoneId`, the three DKIM CNAME records are written to that
  * Route 53 zone and SES verifies on its own. Without it, the records are
@@ -46,6 +47,12 @@ export class EmailStack extends Stack {
 
     this.identity = new ses.EmailIdentity(this, "SesIdentity", { identity });
     this.identity.applyRemovalPolicy(RemovalPolicy.RETAIN);
+    // Retain the DKIM records with the identity. Otherwise deleting this stack
+    // (or a zone change) would delete them while the identity stays, and SES
+    // would later fail DKIM for an identity Cognito may still be using.
+    for (const child of this.identity.node.children) {
+      if (child instanceof route53.CfnRecordSet) child.applyRemovalPolicy(RemovalPolicy.RETAIN);
+    }
 
     new CfnOutput(this, "SesIdentityName", {
       value: domain,

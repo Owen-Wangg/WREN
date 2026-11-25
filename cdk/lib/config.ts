@@ -384,7 +384,12 @@ export function resolveAppConfig(app: App): AppConfig {
       fromEmail: readContext(app, "sesFromEmail"),
       verifiedDomain: readContext(app, "sesVerifiedDomain"),
       region: readContext(app, "sesRegion"),
-      createIdentity: readContext(app, "sesCreateIdentity"),
+      // Accept a JSON boolean too: `"sesCreateIdentity": true` in ~/.cdk.json
+      // arrives as a boolean, which readContext would silently drop.
+      createIdentity:
+        typeof app.node.tryGetContext("sesCreateIdentity") === "boolean"
+          ? (app.node.tryGetContext("sesCreateIdentity") as boolean)
+          : readContext(app, "sesCreateIdentity"),
       hostedZoneId: readContext(app, "sesHostedZoneId"),
     },
     {

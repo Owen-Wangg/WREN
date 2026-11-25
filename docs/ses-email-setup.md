@@ -115,8 +115,11 @@ You should see `SES identity ... verified; 24-hour send quota ...` and then `Cog
 
 - **`... is not verified yet`:** DKIM can take longer than 10 minutes, rarely up to 72 hours. Check **SES console → Verified identities**, and rerun `npm run deploy` when the identity shows **Verified** and DKIM shows **Successful**.
 - **`... is still in the sandbox`:** wait for production access (Step 1), then rerun.
+- **`... already exists ... but is not managed by ${stackPrefix}-Email`:** see [Troubleshooting](#ses-identity--already-exists--but-is-not-managed-by-stackprefix-email).
 
 The settings were saved in Step 2, so reruns don't need the `WREN_SES_*` variables.
+
+To deploy on Cognito's default sender while you wait, rerun with `WREN_SES_FROM_EMAIL=none`. Unsetting the variable isn't enough, because the deploy reuses the saved settings and pauses again. Turning SES back on later means setting the `WREN_SES_*` variables again.
 
 ### Step 4: Verify
 
@@ -146,6 +149,8 @@ npm run deploy
 
 The deploy reads the saved settings from `/${stackPrefix}/auth/ses-email`, checks the identity is still verified, and keeps Cognito on SES. Forgetting the variables does not switch Cognito back to the 50/day sender, and no deploy deletes the SES identity.
 
+`npm run disarm` also keeps SES. It redeploys Compute, which redeploys Cognito too, so it reuses the saved settings. It ignores any `WREN_SES_*` variables; only `npm run deploy` changes the settings.
+
 Set the variables again only to change the settings.
 
 ## What gets created
@@ -153,7 +158,7 @@ Set the variables again only to change the settings.
 | Resource | Stack | Purpose |
 | -------- | ----- | ------- |
 | `AWS::SES::EmailIdentity` | `${stackPrefix}-Email` | Domain identity with DKIM. Retained if the stack is deleted or the domain changes. |
-| 3 Route 53 CNAME records | `${stackPrefix}-Email` | DKIM keys, only when `WREN_SES_HOSTED_ZONE_ID` is set |
+| 3 Route 53 CNAME records | `${stackPrefix}-Email` | DKIM keys, only when `WREN_SES_HOSTED_ZONE_ID` is set. Retained with the identity, so SES keeps passing DKIM if the stack is deleted. |
 | SSM parameter `/${stackPrefix}/auth/ses-email` | written by `npm run deploy` | Saved SES settings |
 | User pool email configuration | `${stackPrefix}-Cognito` | `EmailSendingAccount=DEVELOPER`, sender `"<WREN_APP_NAME> <WREN_SES_FROM_EMAIL>"` |
 | Cognito service-linked role | created by Cognito | Lets Cognito send through SES. The deploying role needs `iam:CreateServiceLinkedRole`; the default CDK bootstrap role has it. |
@@ -170,9 +175,10 @@ The `Email` stack exists only while `WREN_SES_CREATE_IDENTITY=true`.
 ## Changing or removing the sender
 
 - **Change the domain:** set the new values and run `npm run deploy`. WREN creates the new identity; the old one is retained, not deleted.
-- **Switch back to Cognito's sender:** run `npm run deploy` with `WREN_SES_FROM_EMAIL=none`. Cognito returns to the 50/day limit and the saved settings are deleted. The SES identity and the `Email` stack stay. Delete the identity in the SES console if you no longer need it; deleting the `Email` stack leaves the retained identity in place.
+- **Switch back to Cognito's sender:** run `npm run deploy` with `WREN_SES_FROM_EMAIL=none`. Cognito returns to the 50/day limit and the saved settings are deleted. The SES identity and the `Email` stack stay. Deleting the `Email` stack leaves the identity and its DKIM records in place; delete them in the SES and Route 53 consoles if you no longer need them.
+- **Turn WREN-created SES back on after deleting the `Email` stack:** the identity still exists, and CloudFormation can't take it over, so the deploy pauses. Use it as an existing identity instead: set `WREN_SES_FROM_EMAIL` and `WREN_SES_VERIFIED_DOMAIN`, with `WREN_SES_CREATE_IDENTITY=false` and no hosted zone ID.
 
-`npm run undeploy` doesn't touch the `Email` stack or the identity.
+`npm run undeploy` never deletes the `Email` stack or the identity. It lists them in its retained-resources manifest.
 
 ## Troubleshooting
 
@@ -186,7 +192,15 @@ Wait longer; DKIM propagation can take up to 72 hours in rare cases. If you're a
 
 ### `... is still in the sandbox` / emails only reach some addresses
 
-The SES account is still in the sandbox, which only delivers to verified addresses. Request production access from the SES console.
+The SES account is still in the sandbox, which only delivers to verified addresses. Request production access from the SES console. To deploy meanwhile, rerun with `WREN_SES_FROM_EMAIL=none`; unsetting it reuses the saved settings.
+
+### `SES identity ... already exists ... but is not managed by ${stackPrefix}-Email`
+
+`WREN_SES_CREATE_IDENTITY=true` was set for a domain that already has an SES identity, created by hand or kept from an earlier, deleted `Email` stack. CloudFormation can't take over an existing identity. Rerun with `WREN_SES_FROM_EMAIL` and `WREN_SES_VERIFIED_DOMAIN` set and `WREN_SES_CREATE_IDENTITY=false` to use it as it is.
+
+### `${stackPrefix}-Email is UPDATE_ROLLBACK_FAILED` (or another in-progress or failed state)
+
+The deploy won't update an `Email` stack that is mid-update or stuck. Check its events in the CloudFormation console, resolve it (for example with **Continue update rollback**), and rerun.
 
 ### `SES identity ... does not exist in <region>`
 
@@ -261,7 +275,7 @@ npx cdk deploy wren-dev-Cognito \
 
 A direct deploy doesn't wait for SES verification. Deploy `wren-dev-Email` first, wait for **Verified**, then deploy `wren-dev-Cognito`.
 
-> **Warning:** a direct `cdk deploy` of `Cognito` without `-c sesFromEmail` switches Cognito back to its default sender. It doesn't delete the identity, and the next `npm run deploy` restores SES. To avoid retyping the keys, add them to your user-level `~/.cdk.json` (Windows: `%USERPROFILE%\.cdk.json`), as described for [`allowedEmailDomains`](./deployment-guide.md#restricting-signup-to-email-domains).
+> **Warning:** a direct `cdk deploy` without `-c sesFromEmail` switches Cognito back to its default sender. This applies to `Cognito` itself and to any stack that deploys it as a dependency: `Compute`, `Api`, `Amplify`, and `--all`. It doesn't delete the identity, and the next `npm run deploy` restores SES. To avoid retyping the keys, add them to your user-level `~/.cdk.json` (Windows: `%USERPROFILE%\.cdk.json`), as described for [`allowedEmailDomains`](./deployment-guide.md#restricting-signup-to-email-domains). `"sesCreateIdentity": true` works there as a JSON boolean or the string `"true"`.
 
 The CI/CD pipeline deploys only the `Compute` stack, so it never changes the Cognito email setting.
 
