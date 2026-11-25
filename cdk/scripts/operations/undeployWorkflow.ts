@@ -95,7 +95,11 @@ export function buildRetainedManifest(inventory: readonly InventoryEntry[]): Ret
       status: entry.stack.status ?? "UNKNOWN",
     }));
   const resources = inventory.flatMap((entry) => entry.resources
-    .filter((resource) => RETAINED_RESOURCE_TYPES.has(resource.type))
+    .filter((resource) =>
+      RETAINED_RESOURCE_TYPES.has(resource.type) ||
+      // The Email stack's DKIM records are retained with the SES identity.
+      // Only listed for Email: record sets elsewhere are not retained.
+      (entry.concern === "Email" && resource.type === "AWS::Route53::RecordSet"))
     .map((resource) => ({
       stackName: entry.stack.stackName,
       region: entry.region,
@@ -108,9 +112,9 @@ export function buildRetainedManifest(inventory: readonly InventoryEntry[]): Ret
     stacks,
     resources,
     guarantees: [
-      "Database, Cognito, Storage, Vpc, Config, Cicd prerequisites, and CDK bootstrap stacks are not destroyed.",
+      "Database, Cognito, Email (SES identity), Storage, Vpc, Config, Cicd prerequisites, and CDK bootstrap stacks are not destroyed.",
       "RDS deletion protection is never disabled.",
-      "Retained S3, DynamoDB, KMS, ECR, Secrets Manager, and CloudWatch Logs resources are never explicitly deleted.",
+      "Retained S3, DynamoDB, KMS, ECR, Secrets Manager, CloudWatch Logs, SES identity, and SES DKIM record resources are never explicitly deleted.",
       "A full data purge remains a separate manual operation.",
     ],
   };

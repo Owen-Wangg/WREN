@@ -217,6 +217,25 @@ export function cdkContextArgs(
   ];
 }
 
+/**
+ * `cdk deploy` arguments. Without `exclusively`, CDK also deploys every
+ * upstream stack (Compute pulls in Cognito, and Email when it exists).
+ */
+export function cdkDeployArgs(
+  stackNames: readonly string[],
+  context: readonly string[],
+  requireApproval: string,
+  options: { readonly exclusively?: boolean } = {},
+): readonly string[] {
+  return [
+    "deploy",
+    ...stackNames,
+    ...context,
+    ...(options.exclusively ? ["--exclusively"] : []),
+    "--require-approval", requireApproval,
+  ];
+}
+
 interface SesEmailIdentityResponse {
   readonly IdentityType?: string;
   readonly VerifiedForSendingStatus?: boolean;
@@ -225,27 +244,24 @@ interface SesEmailIdentityResponse {
 }
 
 /**
- * Appended to every SES pause. Unsetting WREN_SES_FROM_EMAIL is NOT enough:
- * the deploy would reuse the settings saved in SSM and pause again.
+ * Appended to every SES pause. Unsetting WREN_SES_FROM_EMAIL is not reliable:
+ * if an earlier run saved SES settings to SSM, the deploy reuses them.
  */
 const SES_FALLBACK_HINT =
   "To deploy on Cognito's default sender meanwhile, rerun with WREN_SES_FROM_EMAIL=none " +
-  "(unsetting it reuses the saved SES settings).";
+  "(unsetting it reuses SES settings saved by an earlier run, if any).";
 
 /**
- * The SES settings a run should use, read-only: `WREN_SES_*` when set (if
- * `useEnv`), else the settings saved in SSM by an earlier deploy, else none.
+ * The SES settings a run should use, read-only: `WREN_SES_*` when set, else
+ * the settings saved in SSM by an earlier deploy, else none.
  * `WREN_SES_FROM_EMAIL=none` yields none. Never verifies or writes anything.
  */
 export async function loadSesEmailSettings(
   aws: Pick<AwsCli, "tryJson">,
   config: DeploymentConfig,
-  options: { readonly useEnv: boolean } = { useEnv: true },
 ): Promise<SesEmailConfig | undefined> {
-  if (options.useEnv) {
-    if (config.sesEmail === "none") return undefined;
-    if (config.sesEmail !== undefined) return config.sesEmail;
-  }
+  if (config.sesEmail === "none") return undefined;
+  if (config.sesEmail !== undefined) return config.sesEmail;
   const parameterName = ssmParameterNames.sesEmail(config);
   const saved = await aws.tryJson<ParameterResponse>(["ssm", "get-parameter", "--name", parameterName]);
   const raw = saved?.Parameter?.Value;
@@ -1372,15 +1388,21 @@ export class DeployWorkflow {
       readonly HostedZone?: { readonly Name?: string; readonly Config?: { readonly PrivateZone?: boolean } };
     }>(["route53", "get-hosted-zone", "--id", settings.hostedZoneId ?? ""]);
     const name = zone?.HostedZone?.Name?.replace(/\.$/, "");
+    // Unsetting WREN_SES_HOSTED_ZONE_ID alone does nothing when the zone ID
+    // came from the saved settings, so say to set the variables again.
+    const fix =
+      "Rerun with the correct WREN_SES_HOSTED_ZONE_ID, or to add the DKIM records yourself, rerun with " +
+      "WREN_SES_FROM_EMAIL, WREN_SES_VERIFIED_DOMAIN and WREN_SES_CREATE_IDENTITY=true set and WREN_SES_HOSTED_ZONE_ID unset " +
+      `(this replaces any saved settings). ${SES_FALLBACK_HINT}`;
     if (!zone || name === undefined) {
       throw new ActionRequiredError(
-        `Route 53 hosted zone ${settings.hostedZoneId} was not found in this account. Check WREN_SES_HOSTED_ZONE_ID, or unset it to add the DKIM records yourself.`,
+        `Route 53 hosted zone ${settings.hostedZoneId} was not found in this account. ${fix}`,
       );
     }
     if (zone.HostedZone?.Config?.PrivateZone === true || name !== settings.verifiedDomain) {
       throw new ActionRequiredError(
-        `Route 53 hosted zone ${settings.hostedZoneId} is ${name}${zone.HostedZone?.Config?.PrivateZone ? " (private)" : ""}; ` +
-        `WREN_SES_HOSTED_ZONE_ID must be the public zone named exactly ${settings.verifiedDomain}.`,
+        `Route 53 hosted zone ${settings.hostedZoneId} is ${name}${zone.HostedZone?.Config?.PrivateZone ? " (private)" : ""}, ` +
+        `but it must be the public zone named exactly ${settings.verifiedDomain}. ${fix}`,
       );
     }
   }
@@ -1555,21 +1577,19 @@ export class DeployWorkflow {
   public async disarmAdministratorBootstrap(): Promise<void> {
     await this.resolveAuditPseudonymSaltOwnership();
     const tag = await this.deployedFeedbackEngineImageRef();
-    // `cdk deploy Compute` also redeploys its upstream Cognito stack, so pass
-    // the SES settings the last deploy saved; without them Cognito would
-    // silently revert to its default sender. WREN_SES_* is ignored here: new
-    // SES settings are applied (and verified) only by `npm run deploy`.
-    this.sesEmail = await loadSesEmailSettings(this.aws, this.config, { useEnv: false });
     if (this.config.sesEmail !== undefined) {
-      console.warn("[wren] WREN_SES_* is ignored by disarm; it keeps the SES settings saved by the last deploy. Run npm run deploy to change them.");
+      console.warn("[wren] WREN_SES_* is ignored by disarm; it never changes the Cognito email sender. Run npm run deploy to change it.");
     }
     await disarmTechnicalAdminBootstrap({
       aws: this.aws,
       bootstrapParameter: ssmParameterNames.technicalAdminBootstrapSubject(this.config),
       protectedParameter: ssmParameterNames.protectedAdminSubject(this.config),
       authorizerName: `${this.config.stackPrefix}-authorizer`,
+      // Compute only (--exclusively): disarm changes nothing upstream, and
+      // redeploying Cognito/Email here would apply SES settings without the
+      // checks `npm run deploy` runs, after the arming parameter is gone.
       redeployComputeWithoutSubject: () =>
-        this.deployStacks([`${this.config.stackPrefix}-Compute`], tag, false),
+        this.deployStacks([`${this.config.stackPrefix}-Compute`], tag, false, undefined, { exclusively: true }),
     });
     console.log(
       `[wren] First-admin bootstrap disarmed for ${this.config.stackPrefix}: ` +
@@ -1769,13 +1789,17 @@ export class DeployWorkflow {
     );
   }
 
-  private async deployStacks(stackNames: readonly string[], tag: string, enableCicd: boolean, subject?: string): Promise<void> {
-    await this.cdk([
-      "deploy",
-      ...stackNames,
-      ...this.context(tag, enableCicd, subject),
-      "--require-approval", this.config.requireApproval,
-    ], true);
+  private async deployStacks(
+    stackNames: readonly string[],
+    tag: string,
+    enableCicd: boolean,
+    subject?: string,
+    options: { readonly exclusively?: boolean } = {},
+  ): Promise<void> {
+    await this.cdk(
+      cdkDeployArgs(stackNames, this.context(tag, enableCicd, subject), this.config.requireApproval, options),
+      true,
+    );
   }
 
   private async cdk(args: readonly string[], streamOutput: boolean): Promise<void> {

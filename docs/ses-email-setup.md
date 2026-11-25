@@ -119,7 +119,7 @@ You should see `SES identity ... verified; 24-hour send quota ...` and then `Cog
 
 The settings were saved in Step 2, so reruns don't need the `WREN_SES_*` variables.
 
-To deploy on Cognito's default sender while you wait, rerun with `WREN_SES_FROM_EMAIL=none`. Unsetting the variable isn't enough, because the deploy reuses the saved settings and pauses again. Turning SES back on later means setting the `WREN_SES_*` variables again.
+To deploy on Cognito's default sender while you wait, rerun with `WREN_SES_FROM_EMAIL=none`. Unsetting the variable isn't enough: once Step 2 has saved the settings, the deploy reuses them and pauses again. Turning SES back on later means setting the `WREN_SES_*` variables again.
 
 ### Step 4: Verify
 
@@ -149,7 +149,7 @@ npm run deploy
 
 The deploy reads the saved settings from `/${stackPrefix}/auth/ses-email`, checks the identity is still verified, and keeps Cognito on SES. Forgetting the variables does not switch Cognito back to the 50/day sender, and no deploy deletes the SES identity.
 
-`npm run disarm` also keeps SES. It redeploys Compute, which redeploys Cognito too, so it reuses the saved settings. It ignores any `WREN_SES_*` variables; only `npm run deploy` changes the settings.
+`npm run disarm` never changes the email sender. It redeploys only the Compute stack, so Cognito and the `Email` stack stay as the last `npm run deploy` left them. It ignores any `WREN_SES_*` variables; only `npm run deploy` changes the sender.
 
 Set the variables again only to change the settings.
 
@@ -178,13 +178,13 @@ The `Email` stack exists only while `WREN_SES_CREATE_IDENTITY=true`.
 - **Switch back to Cognito's sender:** run `npm run deploy` with `WREN_SES_FROM_EMAIL=none`. Cognito returns to the 50/day limit and the saved settings are deleted. The SES identity and the `Email` stack stay. Deleting the `Email` stack leaves the identity and its DKIM records in place; delete them in the SES and Route 53 consoles if you no longer need them.
 - **Turn WREN-created SES back on after deleting the `Email` stack:** the identity still exists, and CloudFormation can't take it over, so the deploy pauses. Use it as an existing identity instead: set `WREN_SES_FROM_EMAIL` and `WREN_SES_VERIFIED_DOMAIN`, with `WREN_SES_CREATE_IDENTITY=false` and no hosted zone ID.
 
-`npm run undeploy` never deletes the `Email` stack or the identity. It lists them in its retained-resources manifest.
+`npm run undeploy` never deletes the `Email` stack, the identity, or its DKIM records. It lists all three in its retained-resources manifest.
 
 ## Troubleshooting
 
 ### `Route 53 hosted zone ... was not found` or `... must be the public zone named exactly ...`
 
-`WREN_SES_HOSTED_ZONE_ID` must be a public zone in the deploying account whose name exactly equals the domain. For a subdomain, use a zone for the subdomain itself, not the parent domain's zone. Or unset the variable and add the DKIM records yourself.
+`WREN_SES_HOSTED_ZONE_ID` must be a public zone in the deploying account whose name exactly equals the domain. For a subdomain, use a zone for the subdomain itself, not the parent domain's zone. To add the DKIM records yourself instead, rerun with `WREN_SES_FROM_EMAIL`, `WREN_SES_VERIFIED_DOMAIN` and `WREN_SES_CREATE_IDENTITY=true` set and `WREN_SES_HOSTED_ZONE_ID` unset. Setting the variables again is needed because just unsetting the zone ID would reuse the saved settings, zone ID included.
 
 ### `SES identity ... is not verified yet`
 
@@ -192,7 +192,7 @@ Wait longer; DKIM propagation can take up to 72 hours in rare cases. If you're a
 
 ### `... is still in the sandbox` / emails only reach some addresses
 
-The SES account is still in the sandbox, which only delivers to verified addresses. Request production access from the SES console. To deploy meanwhile, rerun with `WREN_SES_FROM_EMAIL=none`; unsetting it reuses the saved settings.
+The SES account is still in the sandbox, which only delivers to verified addresses. Request production access from the SES console. To deploy meanwhile, rerun with `WREN_SES_FROM_EMAIL=none`. Unsetting it isn't reliable, because it reuses any SES settings an earlier run saved.
 
 ### `SES identity ... already exists ... but is not managed by ${stackPrefix}-Email`
 

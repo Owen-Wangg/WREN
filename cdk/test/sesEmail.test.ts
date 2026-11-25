@@ -161,11 +161,6 @@ describe("loadSesEmailSettings", () => {
     expect(aws.calls).toHaveLength(0);
   });
 
-  it("ignores WREN_SES_* when useEnv is false (disarm keeps the saved sender)", async () => {
-    const config = parseDeploymentConfig({ ...BASE_ENV, WREN_SES_FROM_EMAIL: "none" });
-    expect(await loadSesEmailSettings(savedAws(), config, { useEnv: false })).toEqual(saved);
-  });
-
   it("rejects a saved value that is not JSON", async () => {
     const aws = fakeAws({ "ssm get-parameter": { Parameter: { Value: "nope" } } });
     await expect(loadSesEmailSettings(aws, parseDeploymentConfig(BASE_ENV))).rejects.toThrow("not valid JSON");
@@ -205,7 +200,7 @@ describe("verifySesEmailIdentity", () => {
     expect(message).toContain(`abc._domainkey.${DOMAIN} -> abc.dkim.amazonses.com`);
   });
 
-  it("pauses in the sandbox and points at =none, not unsetting the variable", async () => {
+  it("pauses in the sandbox and points at =none", async () => {
     const message = await pauseMessage({
       "sesv2 get-email-identity": verified,
       "sesv2 get-account": { ProductionAccessEnabled: false },
