@@ -61,7 +61,10 @@ export class AwsCli {
     } catch (error) {
       if (error instanceof CommandError) {
         const output = `${error.result.stderr}\n${error.result.stdout}`;
-        if (/does not exist|not found|ResourceNotFoundException|RepositoryNotFoundException|RepositoryPolicyNotFoundException/i.test(output)) {
+        // Error codes are matched as well as messages because some AWS errors
+        // carry no message text (SSM prints only "(ParameterNotFound) when
+        // calling the GetParameter operation:").
+        if (/does not exist|not found|ResourceNotFoundException|RepositoryNotFoundException|RepositoryPolicyNotFoundException|ParameterNotFound|NoSuchHostedZone/i.test(output)) {
           return undefined;
         }
       }
