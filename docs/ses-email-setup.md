@@ -6,6 +6,8 @@ WREN can send Cognito email (verification codes and password resets) through Ama
 
 This is optional. If you don't have a domain, skip this guide: WREN works on Cognito's default sender, with the daily limit.
 
+> **Status:** the SES path has unit and workflow tests but has not yet been run end to end against a real SES identity. Test it in a non-production environment first, and report anything that doesn't match this guide.
+
 ## Current state
 
 A deployment that follows the [deployment guide](./deployment-guide.md) without the `WREN_SES_*` variables uses Cognito's default sender. Every signup and every password reset counts toward the 50 emails a day, so at most about 50 new users can sign up per day, fewer if people also reset passwords.

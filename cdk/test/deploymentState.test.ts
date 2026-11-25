@@ -15,6 +15,9 @@ import { pendingStages } from "../scripts/operations/plan.js";
 
 const config = parseDeploymentConfig({
   WREN_ENABLE_AMPLIFY: "false",
+  // CI/CD defaults to on and then requires GitHub owner/repo; these
+  // checkpoint tests need neither.
+  WREN_ENABLE_CICD: "false",
   WREN_EXPECTED_ACCOUNT_ID: "123456789012",
   WREN_ALLOWED_EMAIL_DOMAINS: "example.ca",
 });
@@ -71,6 +74,7 @@ describe("deployment checkpoints", () => {
     expect(() => assertCheckpointMatches(checkpoint, "deploy", config, "999999999999")).toThrow("does not match");
     const changed = parseDeploymentConfig({
       WREN_ENABLE_AMPLIFY: "false",
+      WREN_ENABLE_CICD: "false",
       WREN_ENVIRONMENT: "staging",
       WREN_ALLOWED_EMAIL_DOMAINS: "example.ca",
     });
