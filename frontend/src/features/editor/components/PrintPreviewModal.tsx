@@ -1,7 +1,10 @@
 /**
- * Read-only print preview: shows a PDF blob in a modal. The caller supplies
- * `buildPdf` so preview can match document-only or document+debrief export.
- * Does not paginate the live editor.
+ * Read-only print preview: shows the export's pages as images in a modal.
+ * The caller supplies `buildPages` so preview can match document-only or
+ * document+debrief export. Does not paginate the live editor.
+ *
+ * Pages are `<img>` elements, not a PDF in an iframe: the app CSP blocks
+ * `blob:` iframes and the browser PDF viewer (see `pdfPages.ts`).
  */
 import * as Dialog from '@radix-ui/react-dialog';
 import { X } from 'lucide-react';
@@ -12,7 +15,8 @@ export interface PrintPreviewModalProps {
   readonly onOpenChange: (open: boolean) => void;
   readonly documentTitle: string;
   readonly subtitle: string;
-  readonly buildPdf: () => Promise<Blob>;
+  /** Resolves to one image URL (data: or blob:) per printed page. */
+  readonly buildPages: () => Promise<readonly string[]>;
 }
 
 export function PrintPreviewModal({
@@ -20,9 +24,9 @@ export function PrintPreviewModal({
   onOpenChange,
   documentTitle,
   subtitle,
-  buildPdf,
+  buildPages,
 }: PrintPreviewModalProps) {
-  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [pages, setPages] = useState<readonly string[] | null>(null);
   const [error, setError] = useState<string | undefined>(undefined);
   const [busy, setBusy] = useState(false);
 
@@ -30,25 +34,18 @@ export function PrintPreviewModal({
     if (!open) {
       setError(undefined);
       setBusy(false);
-      setObjectUrl(null);
+      setPages(null);
       return;
     }
 
     let cancelled = false;
-    let createdUrl: string | null = null;
     setBusy(true);
     setError(undefined);
-    setObjectUrl(null);
+    setPages(null);
 
-    void buildPdf()
-      .then((blob) => {
-        const url = URL.createObjectURL(blob);
-        if (cancelled) {
-          URL.revokeObjectURL(url);
-          return;
-        }
-        createdUrl = url;
-        setObjectUrl(url);
+    void buildPages()
+      .then((urls) => {
+        if (!cancelled) setPages(urls);
       })
       .catch((cause: unknown) => {
         if (cancelled) return;
@@ -60,7 +57,6 @@ export function PrintPreviewModal({
 
     return () => {
       cancelled = true;
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
     };
     // Snapshot at open — do not rebuild while the user keeps typing behind the modal.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentional snapshot
@@ -94,7 +90,7 @@ export function PrintPreviewModal({
             </Dialog.Close>
           </div>
 
-          <div className="min-h-0 flex-1 bg-surface-muted">
+          <div className="min-h-0 flex-1 overflow-y-auto rounded-b-xl bg-surface-muted">
             {busy && (
               <div className="flex h-full items-center justify-center gap-sm text-body font-sans text-text-secondary">
                 <span
@@ -109,12 +105,18 @@ export function PrintPreviewModal({
                 {error}
               </p>
             )}
-            {objectUrl && !busy && (
-              <iframe
-                title="Print preview"
-                src={objectUrl}
-                className="h-full w-full border-0 bg-surface-muted"
-              />
+            {pages && !busy && (
+              <ol aria-label="Preview pages" className="flex flex-col items-center gap-lg p-xl">
+                {pages.map((src, index) => (
+                  <li key={index} className="w-full max-w-4xl">
+                    <img
+                      src={src}
+                      alt={`Page ${index + 1} of ${pages.length}`}
+                      className="block h-auto w-full bg-surface-primary shadow-md"
+                    />
+                  </li>
+                ))}
+              </ol>
             )}
           </div>
         </Dialog.Content>

@@ -40,6 +40,7 @@ import {
 import {
   combinedDocumentAndDebriefToPdfBlob,
   isEditorContentEmpty,
+  renderCombinedPdfPages,
 } from '@/features/editor/combinedPdfExport';
 import {
   ExportMenu,
@@ -55,7 +56,8 @@ import {
   docxBytesToTiptapContent,
   DocxClientParseError,
 } from '@/features/editor/docxContentMapper';
-import { tiptapContentToPdfBlob } from '@/features/editor/pdfExport';
+import { renderTiptapPdfPages, tiptapContentToPdfBlob } from '@/features/editor/pdfExport';
+import { pdfPagesToImageUrls } from '@/features/editor/pdfPages';
 import { useDraftAutosave } from '@/features/editor/useDraftAutosave';
 import { resolveEffectiveWordLimit, totalDraftWordCount } from '@/features/editor/wordLimit';
 import { useWritingTypes } from '@/features/dashboard/useDashboard';
@@ -838,7 +840,7 @@ export function DocumentEditorPage() {
     }
   };
 
-  const buildPreviewPdf = useCallback(async (): Promise<Blob> => {
+  const buildPreviewPages = useCallback(async (): Promise<string[]> => {
     const cleaned = stripAiMarksFromTipTapContent(currentContent) as JSONContent;
     if (previewIncludeDebriefRef.current) {
       let debrief: Debrief | null = null;
@@ -854,19 +856,23 @@ export function DocumentEditorPage() {
       } catch {
         debriefStatus = 'unavailable';
       }
-      return combinedDocumentAndDebriefToPdfBlob({
-        content: cleaned,
-        documentTitle: documentName,
-        exportDate: new Date(),
-        debrief,
-        debriefStatus,
-      });
+      return pdfPagesToImageUrls(
+        await renderCombinedPdfPages({
+          content: cleaned,
+          documentTitle: documentName,
+          exportDate: new Date(),
+          debrief,
+          debriefStatus,
+        }),
+      );
     }
-    return tiptapContentToPdfBlob(cleaned, {
-      header: currentHeader,
-      footer: currentFooter,
-      lastEditedAt: contentUpdatedAt,
-    });
+    return pdfPagesToImageUrls(
+      await renderTiptapPdfPages(cleaned, {
+        header: currentHeader,
+        footer: currentFooter,
+        lastEditedAt: contentUpdatedAt,
+      }),
+    );
   }, [currentContent, currentHeader, currentFooter, contentUpdatedAt, documentName, envId]);
 
   const handlePreview = ({ includeDebrief }: ExportOptions) => {
@@ -1317,7 +1323,7 @@ export function DocumentEditorPage() {
             ? 'US Letter · with AI Debrief · not editable'
             : 'US Letter · not editable'
         }
-        buildPdf={buildPreviewPdf}
+        buildPages={buildPreviewPages}
       />
     </div>
   );

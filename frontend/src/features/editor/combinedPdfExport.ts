@@ -7,12 +7,13 @@
  * so long content is not clipped and canvas size stays safe.
  */
 import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
 
 import { wordCountFromTipTapContent } from '@wren/types';
 import { isStrengthItem, strengthDisplayText } from '@/features/debrief/debriefItems';
 import { tiptapContentToHtml } from './pdfExport';
+import { LETTER_HEIGHT_PT, LETTER_WIDTH_PT, pdfPagesToBlob } from './pdfPages';
 
+import type { PdfPage } from './pdfPages';
 import type { JSONContent } from '@tiptap/react';
 import type { Debrief, ProgressPattern } from '@/features/debrief/debriefTypes';
 import type { FeedbackItem } from '@wren/types';
@@ -243,12 +244,13 @@ async function waitForImages(root: HTMLElement): Promise<void> {
 }
 
 /**
- * Render the editor + debrief into a multi-page letter PDF.
- * Page 1 includes the title/date header; later pages keep the two-column grid.
+ * Render the editor + debrief into letter-size pages, one captured
+ * page-sized window per page, with a centered page number.
+ * Feed the result to `pdfPagesToBlob` (export) or `pdfPagesToImageUrls` (preview).
  */
-export async function combinedDocumentAndDebriefToPdfBlob(
+export async function renderCombinedPdfPages(
   input: CombinedPdfExportInput,
-): Promise<Blob> {
+): Promise<PdfPage[]> {
   const shell = document.createElement('div');
   shell.setAttribute('data-pdf-export', 'combined');
   shell.style.cssText = [
@@ -292,10 +294,7 @@ export async function combinedDocumentAndDebriefToPdfBlob(
     await waitForImages(inner);
     const totalHeight = Math.max(inner.scrollHeight, CSS_PAGE_HEIGHT);
     const pageCount = Math.max(1, Math.ceil(totalHeight / CSS_PAGE_HEIGHT));
-
-    const pdf = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'letter' });
-    const pageWidth = pdf.internal.pageSize.getWidth();
-    const pageHeight = pdf.internal.pageSize.getHeight();
+    const pages: PdfPage[] = [];
 
     for (let pageIndex = 0; pageIndex < pageCount; pageIndex += 1) {
       inner.style.transform = `translateY(${-pageIndex * CSS_PAGE_HEIGHT}px)`;
@@ -310,26 +309,38 @@ export async function combinedDocumentAndDebriefToPdfBlob(
         windowHeight: CSS_PAGE_HEIGHT,
       });
 
-      if (pageIndex > 0) pdf.addPage();
-      pdf.addImage(
-        canvas.toDataURL('image/jpeg', 0.92),
-        'JPEG',
-        0,
-        0,
-        pageWidth,
-        pageHeight - PDF_FOOTER_BAND_PT,
-      );
-
-      pdf.setFontSize(8);
-      pdf.setTextColor(120, 120, 120);
-      pdf.text(`${pageIndex + 1} / ${pageCount}`, pageWidth / 2, pageHeight - 10, {
-        align: 'center',
+      pages.push({
+        imageDataUrl: canvas.toDataURL('image/jpeg', 0.92),
+        imageX: 0,
+        imageY: 0,
+        imageWidth: LETTER_WIDTH_PT,
+        imageHeight: LETTER_HEIGHT_PT - PDF_FOOTER_BAND_PT,
+        texts: [
+          {
+            text: `${pageIndex + 1} / ${pageCount}`,
+            x: LETTER_WIDTH_PT / 2,
+            y: LETTER_HEIGHT_PT - 10,
+            fontSizePt: 8,
+            color: [120, 120, 120],
+            baseline: 'alphabetic',
+            align: 'center',
+          },
+        ],
       });
-      pdf.setTextColor(0, 0, 0);
     }
 
-    return pdf.output('blob');
+    return pages;
   } finally {
     shell.remove();
   }
+}
+
+/**
+ * Render the editor + debrief into a multi-page letter PDF.
+ * Page 1 includes the title/date header; later pages keep the two-column grid.
+ */
+export async function combinedDocumentAndDebriefToPdfBlob(
+  input: CombinedPdfExportInput,
+): Promise<Blob> {
+  return pdfPagesToBlob(await renderCombinedPdfPages(input));
 }

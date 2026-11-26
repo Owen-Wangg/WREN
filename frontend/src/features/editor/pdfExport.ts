@@ -7,7 +7,6 @@
  */
 import DOMPurify from 'dompurify';
 import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
 
 import {
   isSafeCssColor,
@@ -19,7 +18,10 @@ import {
 
 import type { JSONContent } from '@tiptap/react';
 
+import { LETTER_HEIGHT_PT, LETTER_WIDTH_PT, pdfPagesToBlob } from './pdfPages';
 import { capInlineFontSize } from './tiptapFontSize';
+
+import type { PageTextStamp, PdfPage } from './pdfPages';
 
 export interface PdfExportOptions {
   /** TipTap JSON for the repeating page header; null/undefined = no header. */
@@ -245,9 +247,6 @@ function formatLastEditedAt(iso: string | null | undefined): string {
 
 /** Offscreen HTML host width — 8.5in at 96dpi, matching US Letter PDF export. */
 export const PDF_HOST_WIDTH_PX = 816;
-/** jsPDF letter size in points. */
-const PDF_PAGE_WIDTH_PT = 612;
-const PDF_PAGE_HEIGHT_PT = 792;
 /** Used as both CSS px padding and PDF pt margin (existing exporter convention). */
 const SIDE_MARGIN = 36;
 const BASE_VERTICAL_MARGIN = 36;
@@ -257,12 +256,12 @@ const IMAGE_WAIT_MS = 1500;
 
 /**
  * Convert a rendered export-host height into a US Letter page count using the
- * same slice geometry as {@link tiptapContentToPdfBlob}.
+ * same page-slice geometry as {@link renderTiptapPdfPages}.
  */
 export function printedPageCountFromHostHeight(hostHeightPx: number): number {
   if (!Number.isFinite(hostHeightPx) || hostHeightPx <= 0) return 1;
-  const usableWidthPt = PDF_PAGE_WIDTH_PT - SIDE_MARGIN * 2;
-  const usableHeightPt = PDF_PAGE_HEIGHT_PT - SIDE_MARGIN * 2;
+  const usableWidthPt = LETTER_WIDTH_PT - SIDE_MARGIN * 2;
+  const usableHeightPt = LETTER_HEIGHT_PT - SIDE_MARGIN * 2;
   const imgHeightPt = (hostHeightPx * usableWidthPt) / PDF_HOST_WIDTH_PX;
   return Math.max(1, Math.ceil(imgHeightPt / usableHeightPt));
 }
@@ -329,6 +328,109 @@ export async function estimatePrintedPageCount(
 }
 
 /**
+ * Render TipTap JSON to letter-size pages, with header and footer text
+ * stamped on every page. Feed the result to `pdfPagesToBlob` (export) or
+ * `pdfPagesToImageUrls` (preview).
+ *
+ * Each page is captured separately through a page-sized window, so canvas
+ * size stays constant regardless of document length. A single full-document
+ * capture exceeds browser canvas limits (Safari ~16.7M px) after a few pages
+ * and comes back blank or truncated.
+ */
+export async function renderTiptapPdfPages(
+  content: JSONContent,
+  options?: PdfExportOptions,
+): Promise<PdfPage[]> {
+  const dateStr = formatLastEditedAt(options?.lastEditedAt);
+  const usableWidth = LETTER_WIDTH_PT - SIDE_MARGIN * 2;
+  const usableHeight = LETTER_HEIGHT_PT - SIDE_MARGIN * 2;
+  /** Host pixels that fill one page's usable height (1088px for US Letter). */
+  const sliceHeightPx = Math.round((usableHeight * PDF_HOST_WIDTH_PX) / usableWidth);
+
+  const host = createPdfExportHost(content, options);
+  // The shell is the offscreen page-sized window; the host scrolls inside it.
+  host.style.position = 'static';
+  host.style.left = '';
+  host.style.top = '';
+  const shell = document.createElement('div');
+  shell.setAttribute('data-pdf-export-shell', 'true');
+  shell.style.cssText = [
+    'position:fixed',
+    'left:-10000px',
+    'top:0',
+    `width:${PDF_HOST_WIDTH_PX}px`,
+    `height:${sliceHeightPx}px`,
+    'overflow:hidden',
+    'background:#fff',
+  ].join(';');
+  shell.appendChild(host);
+  document.body.appendChild(shell);
+
+  const pageImages: string[] = [];
+  let totalPages: number;
+  try {
+    await waitForHostImages(host);
+    totalPages = printedPageCountFromHostHeight(host.offsetHeight);
+
+    for (let pageIndex = 0; pageIndex < totalPages; pageIndex += 1) {
+      host.style.transform = `translateY(${-pageIndex * sliceHeightPx}px)`;
+      const canvas = await html2canvas(shell, {
+        scale: 2,
+        useCORS: true,
+        backgroundColor: '#ffffff',
+        logging: false,
+        width: PDF_HOST_WIDTH_PX,
+        height: sliceHeightPx,
+        windowWidth: PDF_HOST_WIDTH_PX,
+        windowHeight: sliceHeightPx,
+      });
+      pageImages.push(canvas.toDataURL('image/jpeg', 0.92));
+      // Release the backing store before capturing the next page.
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    shell.remove();
+  }
+
+  const stampsFor = (pageNum: number): PageTextStamp[] => {
+    const stamps: PageTextStamp[] = [];
+    const header = resolveHFText(options?.header, pageNum, totalPages, dateStr);
+    if (header) {
+      stamps.push({
+        text: header,
+        x: SIDE_MARGIN,
+        y: SIDE_MARGIN - 6,
+        fontSizePt: 8,
+        color: [100, 100, 100],
+        baseline: 'bottom',
+      });
+    }
+    const footer = resolveHFText(options?.footer, pageNum, totalPages, dateStr);
+    if (footer) {
+      stamps.push({
+        text: footer,
+        x: SIDE_MARGIN,
+        y: LETTER_HEIGHT_PT - SIDE_MARGIN + 6,
+        fontSizePt: 8,
+        color: [100, 100, 100],
+        baseline: 'top',
+      });
+    }
+    return stamps;
+  };
+
+  return pageImages.map((imageDataUrl, index) => ({
+    imageDataUrl,
+    imageX: SIDE_MARGIN,
+    imageY: SIDE_MARGIN,
+    imageWidth: usableWidth,
+    imageHeight: usableHeight,
+    texts: stampsFor(index + 1),
+  }));
+}
+
+/**
  * Render TipTap JSON to a PDF Blob (letter size, multi-page).
  * Header and footer are drawn programmatically on every page.
  */
@@ -336,76 +438,5 @@ export async function tiptapContentToPdfBlob(
   content: JSONContent,
   options?: PdfExportOptions,
 ): Promise<Blob> {
-  const hasHeader = options?.header != null;
-  const hasFooter = options?.footer != null;
-  const dateStr = formatLastEditedAt(options?.lastEditedAt);
-
-  const host = createPdfExportHost(content, options);
-  document.body.appendChild(host);
-
-  try {
-    await waitForHostImages(host);
-    const canvas = await html2canvas(host, {
-      scale: 2,
-      useCORS: true,
-      backgroundColor: '#ffffff',
-      logging: false,
-    });
-
-    const pdf = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'letter' });
-    const pageWidth = pdf.internal.pageSize.getWidth();
-    const pageHeight = pdf.internal.pageSize.getHeight();
-    const usableWidth = pageWidth - SIDE_MARGIN * 2;
-    const usableHeight = pageHeight - SIDE_MARGIN * 2;
-    const imgWidth = usableWidth;
-    const imgHeight = (canvas.height * imgWidth) / canvas.width;
-
-    const totalPages = Math.max(1, Math.ceil(imgHeight / usableHeight));
-
-    const imgData = canvas.toDataURL('image/jpeg', 0.92);
-
-    let heightLeft = imgHeight;
-    let imgPosition = SIDE_MARGIN;
-    let pageIndex = 0;
-
-    const drawHeaderFooter = (pgNum: number) => {
-      pdf.setFontSize(8);
-      pdf.setTextColor(100, 100, 100);
-
-      if (hasHeader) {
-        const text = resolveHFText(options!.header, pgNum, totalPages, dateStr);
-        if (text) {
-          pdf.text(text, SIDE_MARGIN, SIDE_MARGIN - 6, { baseline: 'bottom' });
-        }
-      }
-
-      if (hasFooter) {
-        const text = resolveHFText(options!.footer, pgNum, totalPages, dateStr);
-        if (text) {
-          pdf.text(text, SIDE_MARGIN, pageHeight - SIDE_MARGIN + 6, { baseline: 'top' });
-        }
-      }
-
-      pdf.setTextColor(0, 0, 0);
-      pdf.setFontSize(12);
-    };
-
-    pdf.addImage(imgData, 'JPEG', SIDE_MARGIN, imgPosition, imgWidth, imgHeight);
-    drawHeaderFooter(pageIndex + 1);
-    heightLeft -= usableHeight;
-    pageIndex += 1;
-
-    while (heightLeft > 0) {
-      imgPosition = SIDE_MARGIN - (imgHeight - heightLeft);
-      pdf.addPage();
-      pdf.addImage(imgData, 'JPEG', SIDE_MARGIN, imgPosition, imgWidth, imgHeight);
-      drawHeaderFooter(pageIndex + 1);
-      heightLeft -= usableHeight;
-      pageIndex += 1;
-    }
-
-    return pdf.output('blob');
-  } finally {
-    host.remove();
-  }
+  return pdfPagesToBlob(await renderTiptapPdfPages(content, options));
 }
