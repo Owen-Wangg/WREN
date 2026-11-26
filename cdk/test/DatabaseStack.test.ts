@@ -108,6 +108,25 @@ describe("DatabaseStack", () => {
   });
 
   it("matches the synthesized template snapshot", () => {
-    expect(template.toJSON()).toMatchSnapshot();
+    // Lambda asset keys are content hashes of the built bundles, which differ
+    // between machines (OS, line endings, esbuild output). Mask them so the
+    // snapshot checks the template, not the build host. The migrations
+    // fingerprint is line-ending-normalized and stays in the snapshot.
+    const masked = JSON.parse(
+      JSON.stringify(template.toJSON()).replace(/"[0-9a-f]{64}\.zip"/g, '"<asset-hash>.zip"'),
+    ) as unknown;
+    expect(masked).toMatchSnapshot();
+  });
+
+  it("fingerprints migrations independently of line endings", () => {
+    // The snapshot pins the exact value, computed from LF-normalized SQL so it
+    // matches on Windows and Linux. A new or changed migration changes it;
+    // update the snapshot with `npx jest -u test/DatabaseStack.test.ts`.
+    const resources = Object.values(template.findResources("AWS::CloudFormation::CustomResource"));
+    const fingerprints = resources
+      .map((resource) => resource.Properties?.migrationsFingerprint as string | undefined)
+      .filter((value): value is string => typeof value === "string");
+    expect(fingerprints).toHaveLength(1);
+    expect(fingerprints[0]).toMatch(/^[0-9a-f]{16}$/);
   });
 });

@@ -108,7 +108,12 @@ export class MigrationRunner extends CustomResource {
   }
 }
 
-/** Stable hash of migration names and contents so every SQL change forces an update. */
+/**
+ * Stable hash of migration names and contents so every SQL change forces an
+ * update. Line endings are normalized to LF first, so a Windows checkout
+ * (core.autocrlf=true gives CRLF files) and Linux CI produce the same
+ * fingerprint for the same committed SQL.
+ */
 function hashMigrationFiles(): string {
   const dir = path.join(__dirname, '../../../backend/database/migrations');
   const files = fs
@@ -119,7 +124,7 @@ function hashMigrationFiles(): string {
   for (const file of files) {
     hash.update(file);
     hash.update('\0');
-    hash.update(fs.readFileSync(path.join(dir, file)));
+    hash.update(fs.readFileSync(path.join(dir, file), 'utf8').replace(/\r\n/g, '\n'));
     hash.update('\0');
   }
   return hash.digest('hex').slice(0, 16);
