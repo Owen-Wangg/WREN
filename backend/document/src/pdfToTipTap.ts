@@ -81,6 +81,11 @@ type Line = {
   text: string;
   maxFontSize: number;
   minX: number;
+  /**
+   * The line starts with something shaped like a letter / roman marker
+   * ("A.", "v.", "II.") that is not part of a list, so it stays plain text.
+   */
+  plainMarker?: boolean;
 };
 
 /** One logical table row: cells as rich runs (not flattened strings). */
@@ -380,6 +385,7 @@ function itemsToLines(items: SpatialTextItem[]): Line[] {
 }
 
 function isListLine(line: Line): ListMarker | null {
+  if (line.plainMarker) return null;
   // Lone bullet glyph with no body — still a list item.
   const marker = parseListMarker(line.text.trim());
   if (!marker || marker.kind === 'bullet') return marker;
@@ -391,6 +397,60 @@ function isListLine(line: Line): ListMarker | null {
   }
 
   return marker;
+}
+
+type OrderedMarker = Extract<ListMarker, { kind: 'ordered' }>;
+
+/**
+ * Letter or roman marker ("A.", "v.", "iii)"). Unlike "1.", these are also
+ * initials and abbreviations ("J. Smith", "Pecore v. Pecore", "s. 3"), so
+ * they need more evidence before they count as list markers.
+ */
+function weakMarker(line: Line): OrderedMarker | null {
+  const marker = isListLine(line);
+  return marker?.kind === 'ordered' && marker.style ? marker : null;
+}
+
+/** True when `b` is the item right after `a` in the same lettered / roman list. */
+function isNextMarker(a: OrderedMarker, b: OrderedMarker): boolean {
+  return a.style === b.style && b.value === a.value + 1;
+}
+
+/**
+ * True when a line that starts with a letter / roman marker is really the
+ * wrapped middle of a sentence: the previous line hasn't ended a sentence or
+ * introduced a list (":" / ";"), and isn't the previous item of the same list.
+ */
+function isWrappedWeakMarker(prev: Line, next: Line): boolean {
+  const marker = weakMarker(next);
+  if (!marker) return false;
+  const prevText = prev.text.trimEnd();
+  if (endsSentence(prevText) || /[:;]["')\]]*$/.test(prevText)) return false;
+  const prevMarker = weakMarker(prev);
+  return !(prevMarker && isNextMarker(prevMarker, marker));
+}
+
+/**
+ * Mark letter / roman marker lines that have no neighbouring item in the same
+ * list as plain text, so "A. Jones on behalf of..." or a lone "I. Background"
+ * keeps its text instead of becoming a one-item list. Deeper-indented list
+ * lines (sub-items) between two items are skipped.
+ */
+function demoteLoneWeakMarkers(lines: Line[], baselineX: number, indentGap: number): void {
+  const markers = lines.map(weakMarker);
+  const depth = (k: number) => lineIndentLevel(lines[k]!, baselineX, indentGap);
+  const hasNeighbour = (i: number, step: 1 | -1): boolean => {
+    const own = markers[i]!;
+    let j = i + step;
+    while (j >= 0 && j < lines.length && isListLine(lines[j]!) && depth(j) > depth(i)) j += step;
+    const other = j >= 0 && j < lines.length ? markers[j] : null;
+    if (!other) return false;
+    return step === 1 ? isNextMarker(own, other) : isNextMarker(other, own);
+  };
+  const lone = markers.map((m, i) => m != null && !hasNeighbour(i, 1) && !hasNeighbour(i, -1));
+  lone.forEach((isLone, i) => {
+    if (isLone) lines[i]!.plainMarker = true;
+  });
 }
 
 /**
@@ -977,7 +1037,9 @@ function shouldMergeSoftWrap(
   // A list item, or a numbered paragraph set off by a tab (or following a
   // finished sentence), starts a new block. An untabbed "(1)" can be a wrapped
   // line of prose ("under subsection / (1) of the Act"), so it may still merge.
-  if (isListLine(next)) return false;
+  // A letter / roman "marker" mid-sentence ("...Justice / J. Smith") is an
+  // initial or abbreviation, so the line may still merge.
+  if (isListLine(next) && !isWrappedWeakMarker(prev, next)) return false;
   if (
     startsWithParagraphNumber(next) &&
     (markedTextStartX(next) != null || endsSentence(prev.text))
@@ -1336,6 +1398,7 @@ function spatialItemsToBlocks(items: SpatialTextItem[], rulings?: PageRulings): 
 function linesToBlocks(rawLines: Line[], layout: PageLayout): TipTapNode[] {
   const { medianFontSize, baselineX, scale, bounds } = layout;
   const lines = mergeSoftWrappedLines(rawLines, medianFontSize, baselineX, scale.indentGap);
+  demoteLoneWeakMarkers(lines, baselineX, scale.indentGap);
 
   const blocks: TipTapNode[] = [];
   let i = 0;

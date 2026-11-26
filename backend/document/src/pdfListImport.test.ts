@@ -177,3 +177,63 @@ describe('Textract lists', () => {
     expect(itemTexts(list)).toEqual(['Alpha item', 'Beta item']);
   });
 });
+
+describe('digital PDF: initials and abbreviations are not list markers', () => {
+  const at = (t: string, y: number, x = 72) => item(t, x, y, t.length * 6);
+  const blocks = (lines: Array<[string, number?]>) =>
+    (spatialPagesToTipTap([
+      { textItems: lines.map(([t, x], i) => at(t, 100 + i * 14, x)) },
+    ]).content ?? []) as TipTapNode[];
+
+  it('rejoins a sentence that wraps before "v.", "J." or "s."', () => {
+    const out = blocks([
+      ['The leading authority on the presumption of resulting trust is Pecore'],
+      ['v. Pecore, 2007 SCC 17, where the court considered gratuitous transfers.'],
+      ['The trial judge relied on the reasons of Justice'],
+      ['J. Smith and applied the test set out under the Act,'],
+      ['s. 3 of which permits the court to vary the order.'],
+    ]);
+    expect(out.some((n) => n.type === 'orderedList')).toBe(false);
+    const all = out.map(text).join(' ');
+    expect(all).toContain('is Pecore v. Pecore, 2007 SCC 17');
+    expect(all).toContain('Justice J. Smith and applied');
+    expect(all).toContain('the Act, s. 3 of which');
+  });
+
+  it('keeps the text of a lone letter line after a finished sentence', () => {
+    const out = blocks([
+      ['Counsel for the plaintiff conceded the point at the hearing.'],
+      ['A. Jones appeared on behalf of the defendants in Vancouver.'],
+    ]);
+    expect(out.some((n) => n.type === 'orderedList')).toBe(false);
+    expect(out.map(text).join(' ')).toContain('A. Jones appeared');
+  });
+
+  it('still builds lettered and roman lists with consecutive markers', () => {
+    const out = blocks([
+      ['The court must decide two issues:'],
+      ['A. whether the transfer was a gift; and'],
+      ['B. whether the father had capacity.'],
+      ['The headings are:'],
+      ['I. Background'],
+      ['II. Analysis'],
+    ]);
+    const lists = out.filter((n) => n.type === 'orderedList');
+    expect(lists.map(itemTexts)).toEqual([
+      ['whether the transfer was a gift; and', 'whether the father had capacity.'],
+      ['Background', 'Analysis'],
+    ]);
+  });
+
+  it('still builds numeric lists that wrap mid-sentence', () => {
+    const out = blocks([
+      ['The plaintiff seeks the following orders and'],
+      ['1. a declaration that the gift was valid;'],
+      ['2. costs.'],
+    ]);
+    expect(itemTexts(out.find((n) => n.type === 'orderedList'))).toEqual([
+      'a declaration that the gift was valid;',
+      'costs.',
+    ]);
+  });
+});
