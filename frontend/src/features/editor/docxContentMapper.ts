@@ -35,6 +35,7 @@ import {
 } from 'officeparser';
 
 import { createDocxRunFormatter, type DocxRunFormatter } from './docxRunFormatting';
+import { normalizeDocxNumbering } from './docxNumbering';
 import { acceptDocxTrackedChanges } from './docxTrackedChanges';
 import { MAX_INDENT_LEVEL } from './tiptapIndent';
 
@@ -1003,7 +1004,7 @@ export async function docxBytesToTiptapContent(
   bytes: Uint8Array,
 ): Promise<JSONContent> {
   try {
-    const accepted = acceptDocxTrackedChanges(bytes);
+    const accepted = normalizeDocxNumbering(acceptDocxTrackedChanges(bytes));
     const ast = await OfficeParser.parseOffice(accepted, {
       fileType: 'docx',
       extractAttachments: true,
