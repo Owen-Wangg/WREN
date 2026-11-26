@@ -44,6 +44,7 @@ import {
 } from './textractConfidence.js';
 import {
   isCanliiOverlayStamp,
+  isProseDominantTable,
   looksLikeStandaloneHeading,
   looksLikeBodyCopy,
 } from './pdfHeadingHeuristics.js';
@@ -500,6 +501,34 @@ function cellParagraphNode(text: string, rightAligned: boolean, isBold: boolean)
   return para;
 }
 
+/** TABLE blocks below this Textract confidence are rendered as text instead. */
+const TABLE_MIN_CONFIDENCE = 50;
+
+/**
+ * False for TABLE blocks that are probably prose: low confidence, or a table
+ * Textract did not mark `STRUCTURED_TABLE` whose rows are mostly sentences.
+ * Rendering those as a grid splits sentences at Textract's guessed columns.
+ */
+function isTrustedTable(
+  table: Block,
+  cells: ReadonlyArray<{ row: number; col: number; text: string }>,
+): boolean {
+  if (typeof table.Confidence === 'number' && table.Confidence < TABLE_MIN_CONFIDENCE) {
+    return false;
+  }
+  if ((table.EntityTypes ?? []).includes('STRUCTURED_TABLE')) return true;
+  const byRow = new Map<number, Array<{ col: number; text: string }>>();
+  for (const c of cells) {
+    const row = byRow.get(c.row) ?? [];
+    row.push(c);
+    byRow.set(c.row, row);
+  }
+  const rows = [...byRow.values()].map((row) =>
+    row.sort((a, b) => a.col - b.col).map((c) => c.text),
+  );
+  return !isProseDominantTable(rows);
+}
+
 function tableFromBlock(table: Block, byId: Map<string, Block>): TipTapNode | null {
   const cells: Array<{
     row: number;
@@ -535,6 +564,7 @@ function tableFromBlock(table: Block, byId: Map<string, Block>): TipTapNode | nu
   }
 
   if (cells.length === 0) return null;
+  if (!isTrustedTable(table, cells)) return null;
 
   const maxRow = Math.max(...cells.map((c) => c.row));
   const maxCol = Math.max(...cells.map((c) => c.col + c.colSpan - 1));
@@ -690,6 +720,66 @@ function emitTableForLayout(
   return true;
 }
 
+type LayoutAnchor = { block: Block; index: number };
+
+/** Share of an orphan table's words already rendered as text that means "skip it". */
+const ORPHAN_TABLE_RENDERED_MAX = 0.5;
+
+function blockTop(block: Block): number {
+  return block.Geometry?.BoundingBox?.Top ?? 0;
+}
+
+/**
+ * Emit TABLE blocks no layout block claimed. A table whose words were already
+ * rendered as paragraphs is skipped (it used to be appended again at the end
+ * of the document). The rest are inserted before the first layout block that
+ * starts below them on the same page, or on a later page.
+ */
+function insertOrphanTables(
+  allBlocks: readonly Block[],
+  byId: Map<string, Block>,
+  consumedTableIds: ReadonlySet<string>,
+  anchors: readonly LayoutAnchor[],
+  tableLayouts: ReadonlySet<Block>,
+  nodes: TipTapNode[],
+): void {
+  const renderedWordIds = new Set<string>();
+  for (const { block } of anchors) {
+    if (tableLayouts.has(block)) continue;
+    for (const line of collectChildLineBlocks(block, byId)) {
+      for (const id of childIds(line)) renderedWordIds.add(id);
+    }
+  }
+
+  const inserts: Array<{ index: number; order: number; node: TipTapNode }> = [];
+  allBlocks.forEach((block, order) => {
+    if (block.BlockType !== 'TABLE' || !block.Id || consumedTableIds.has(block.Id)) return;
+    const wordIds = childIds(block).flatMap((id) => {
+      const cell = byId.get(id);
+      return cell ? collectCellWords(cell, byId).flatMap((w) => (w.Id ? [w.Id] : [])) : [];
+    });
+    if (wordIds.length > 0) {
+      const rendered = wordIds.filter((id) => renderedWordIds.has(id)).length;
+      if (rendered / wordIds.length > ORPHAN_TABLE_RENDERED_MAX) return;
+    }
+    const node = tableFromBlock(block, byId);
+    if (!node) return;
+
+    const page = block.Page ?? 1;
+    const top = blockTop(block);
+    const after = anchors.find(({ block: a }) => {
+      const aPage = a.Page ?? 1;
+      return aPage > page || (aPage === page && blockTop(a) > top);
+    });
+    inserts.push({ index: after ? after.index : nodes.length, order, node });
+  });
+
+  // Splice from the back so earlier indexes stay valid; ties keep block order.
+  inserts
+    .sort((a, b) => b.index - a.index || b.order - a.order)
+    .forEach(({ index, node }) => nodes.splice(index, 0, node));
+}
+
 /**
  * Convert AnalyzeDocument blocks (LAYOUT + TABLES) into a TipTap document.
  *
@@ -823,6 +913,10 @@ function enrichedPipeline(
   const tableBlocks = allBlocks.filter((b) => b.BlockType === 'TABLE');
   const allLineConfidences: number[] = [];
   const pageLineConfidences = new Map<number, number[]>();
+  /** Each rendered layout block and the node index where its output starts. */
+  const anchors: LayoutAnchor[] = [];
+  /** Layout blocks whose output is a table rather than their own lines. */
+  const tableLayouts = new Set<Block>();
 
   const markDescendantLayoutsConsumed = (block: Block) => {
     for (const id of childIds(block)) {
@@ -851,6 +945,7 @@ function enrichedPipeline(
     if (!type?.startsWith('LAYOUT_')) continue;
     if (block.Id && consumedLayoutIds.has(block.Id)) continue;
     if (SKIP_LAYOUT.has(type)) continue;
+    anchors.push({ block, index: nodes.length });
 
     if (type === 'LAYOUT_FIGURE') {
       const page = block.Page ?? 1;
@@ -893,28 +988,22 @@ function enrichedPipeline(
       continue;
     }
 
-    if (type === 'LAYOUT_TABLE') {
-      if (!emitTableForLayout(block, byId, tableBlocks, consumedTableIds, nodes)) {
-        const lines = collectChildLines(block, byId);
-        const text = linesToPlainText(lines);
-        if (text) nodes.push(paragraphNode(text));
-      }
-      if (block.Id) consumedLayoutIds.add(block.Id);
-      markDescendantLayoutsConsumed(block);
-      continue;
-    }
-
+    // A LAYOUT_TABLE with no trusted TABLE falls through to the text pipeline
+    // below, so its lines keep their paragraph structure.
     if (
-      TABLE_ABSORBABLE_LAYOUT.has(type) &&
-      emitTableForLayout(
-        block,
-        byId,
-        tableBlocks,
-        consumedTableIds,
-        nodes,
-        TEXT_IN_TABLE_OVERLAP_MIN,
-      )
+      (type === 'LAYOUT_TABLE' &&
+        emitTableForLayout(block, byId, tableBlocks, consumedTableIds, nodes)) ||
+      (TABLE_ABSORBABLE_LAYOUT.has(type) &&
+        emitTableForLayout(
+          block,
+          byId,
+          tableBlocks,
+          consumedTableIds,
+          nodes,
+          TEXT_IN_TABLE_OVERLAP_MIN,
+        ))
     ) {
+      tableLayouts.add(block);
       if (block.Id) consumedLayoutIds.add(block.Id);
       markDescendantLayoutsConsumed(block);
       continue;
@@ -996,14 +1085,7 @@ function enrichedPipeline(
     markDescendantLayoutsConsumed(block);
   }
 
-  // Orphan TABLE blocks not linked from LAYOUT_TABLE
-  for (const block of allBlocks) {
-    if (block.BlockType !== 'TABLE' || !block.Id || consumedTableIds.has(block.Id)) {
-      continue;
-    }
-    const table = tableFromBlock(block, byId);
-    if (table) nodes.push(table);
-  }
+  insertOrphanTables(allBlocks, byId, consumedTableIds, anchors, tableLayouts, nodes);
 
   // --- Step 10: Page-level confidence warnings ---
   // Wrap stitching runs later in polishPdfTipTapNodes, after heading promotion.

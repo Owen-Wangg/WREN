@@ -229,3 +229,102 @@ describe('ruled tables (real pdf.js)', () => {
     expect(rowTexts(content[1]!)[1]).toEqual(['Smith', '', 'Jane Doe of Doe and Partners LLP']);
   });
 });
+
+describe('borderless false tables (real pdf.js)', () => {
+  const at = (text: string, x: number, y: number, font?: 'italic'): PdfTextSpec => ({
+    text,
+    x,
+    y,
+    ...(font ? { font } : {}),
+  });
+
+  async function convert(texts: PdfTextSpec[]): Promise<TipTapNode[]> {
+    const pages = await extractSpatialPagesFromPdf(buildPdf([{ texts }]));
+    return (spatialPagesToTipTap(pages).content ?? []) as TipTapNode[];
+  }
+
+  function hasTable(nodes: TipTapNode[]): boolean {
+    return nodes.some((n) => n.type === 'table' || hasTable(n.content ?? []));
+  }
+
+  it('keeps tabbed numbered paragraphs with a hanging indent as a list', async () => {
+    const content = await convert([
+      at('1.', 72, 100),
+      at('The plaintiff relies on', 108, 100),
+      at('Pecore v. Pecore', 228, 100, 'italic'),
+      at('for the presumption that', 318, 100),
+      at('applies to gratuitous transfers between a parent and adult child.', 108, 116),
+      at('2.', 72, 140),
+      at('The defendant says the evidence shows the father kept control.', 108, 140),
+    ]);
+    expect(hasTable(content)).toBe(false);
+    expect(content.map((n) => n.type)).toEqual(['orderedList']);
+    const items = (content[0]!.content ?? []).map((item) => allText([item]));
+    expect(items).toEqual([
+      'The plaintiff relies on Pecore v. Pecore for the presumption that applies to gratuitous transfers between a parent and adult child.',
+      'The defendant says the evidence shows the father kept control.',
+    ]);
+  });
+
+  it('keeps bracketed paragraph numbers as whole paragraphs', async () => {
+    for (const wrapX of [126, 72]) {
+      const content = await convert([
+        at('[12]', 72, 100),
+        at('The plaintiff says the transfer of the property was a gift and that', 126, 100),
+        at('her father intended to benefit her. The defendants say it was not.', wrapX, 116),
+        at('[13]', 72, 140),
+        at('For the reasons that follow, I find that the plaintiff has proven the', 126, 140),
+        at('gift on a balance of probabilities and the claim is allowed.', wrapX, 156),
+      ]);
+      expect(hasTable(content)).toBe(false);
+      expect(content.map((n) => allText([n]))).toEqual([
+        '[12] The plaintiff says the transfer of the property was a gift and that her father intended to benefit her. The defendants say it was not.',
+        '[13] For the reasons that follow, I find that the plaintiff has proven the gift on a balance of probabilities and the claim is allowed.',
+      ]);
+    }
+  });
+
+  it('does not turn tab-separated "Issue" sentences into a table', async () => {
+    const content = await convert([
+      at('Issue 1:', 72, 100),
+      at('Was the transfer a gift to the plaintiff?', 160, 100),
+      at('Issue 2:', 72, 116),
+      at('If so, did the father have capacity at the time?', 160, 116),
+    ]);
+    expect(hasTable(content)).toBe(false);
+    expect(content.map((n) => allText([n]))).toEqual([
+      'Issue 1: Was the transfer a gift to the plaintiff?',
+      'Issue 2: If so, did the father have capacity at the time?',
+    ]);
+  });
+
+  it('never splits a sentence across columns', async () => {
+    // Row 2's gap at x=228 used to add a column that cut row 1 mid-sentence.
+    const content = await convert([
+      at('Ref', 72, 100),
+      at('The plaintiff relies on', 108, 100),
+      at('Pecore v. Pecore', 228, 100, 'italic'),
+      at('Ref', 72, 124),
+      at('Under s. 3,', 108, 124),
+      at('the court may vary', 228, 124),
+      at('Ref', 72, 148),
+      at('Costs', 108, 148),
+      at('to the plaintiff', 228, 148),
+    ]);
+    const first = content[0]!;
+    expect(first.type).toBe('paragraph');
+    expect(allText([first])).toBe('Ref The plaintiff relies on Pecore v. Pecore');
+  });
+
+  it('still detects a short borderless table', async () => {
+    const content = await convert([
+      at('Party', 72, 100),
+      at('Role', 250, 100),
+      at('Smith', 72, 116),
+      at('Plaintiff', 250, 116),
+      at('Jones', 72, 132),
+      at('Defendant', 250, 132),
+    ]);
+    expect(content.map((n) => n.type)).toEqual(['table']);
+  });
+});

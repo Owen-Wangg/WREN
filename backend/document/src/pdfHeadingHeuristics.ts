@@ -130,6 +130,34 @@ export function looksLikeBodyCopy(text: string): boolean {
 }
 
 /**
+ * True when a table cell reads as running prose rather than a data value:
+ * body copy, or a sentence of six or more words ending in `.` / `?` / `!`.
+ */
+export function looksLikeProseCell(text: string): boolean {
+  const t = text.replace(/\s+/g, ' ').trim();
+  if (t.length === 0) return false;
+  if (looksLikeBodyCopy(t)) return true;
+  return wordCount(t) >= 6 && /[a-z][.!?]["')\]]*$/.test(t);
+}
+
+/**
+ * True when at least half of a table's rows hold a prose cell. Such a "table"
+ * is almost always paragraphs laid out with tab stops (numbered paragraphs,
+ * "Issue 1:" lists), not tabular data.
+ */
+export function isProseDominantTable(rows: readonly (readonly string[])[]): boolean {
+  if (rows.length === 0) return false;
+  // A sentence already cut across cells only shows as prose once rejoined.
+  const isProseRow = (cells: readonly string[]): boolean => {
+    if (cells.some(looksLikeProseCell)) return true;
+    const joined = cells.join(' ').replace(/\s+/g, ' ').trim();
+    return wordCount(joined) >= 8 && /[a-z][.!?]["')\]]*$/.test(joined);
+  };
+  const proseRows = rows.filter(isProseRow).length;
+  return proseRows * 2 >= rows.length;
+}
+
+/**
  * Heading level 1–3, or null for body copy.
  * Size-based promotion is handled by callers that have font metrics.
  */

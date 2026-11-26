@@ -44,16 +44,28 @@ function layout(id: string, type: string, childIds: string[], box: Box, page = 1
 
 /** A 2×2 table at y=0.4..0.5 with LINE + WORD blocks for each cell. */
 function twoByTwoTable(page = 1): { blocks: Block[]; lineIds: string[] } {
-  const texts = [
-    ['Party', 'Role'],
-    ['Smith', 'Plaintiff'],
-  ];
+  return gridTable(
+    [
+      ['Party', 'Role'],
+      ['Smith', 'Plaintiff'],
+    ],
+    { page },
+  );
+}
+
+/** A table at y=0.4 (rows 0.05 apart) with one LINE + WORD per cell. */
+function gridTable(
+  texts: string[][],
+  opts: { page?: number; confidence?: number; entityTypes?: string[]; top?: number } = {},
+): { blocks: Block[]; lineIds: string[] } {
+  const page = opts.page ?? 1;
+  const top = opts.top ?? 0.4;
   const blocks: Block[] = [];
   const cellIds: string[] = [];
   const lineIds: string[] = [];
   texts.forEach((row, r) => {
     row.forEach((text, c) => {
-      const box: Box = { Left: 0.1 + c * 0.4, Top: 0.4 + r * 0.05, Width: 0.3, Height: 0.04 };
+      const box: Box = { Left: 0.1 + c * 0.4, Top: top + r * 0.05, Width: 0.3, Height: 0.04 };
       const wordBox: Box = { ...box, Top: box.Top + 0.01, Height: 0.02, Width: 0.1 };
       const wId = `p${page}w${r}${c}`;
       const lId = `p${page}l${r}${c}`;
@@ -81,8 +93,12 @@ function twoByTwoTable(page = 1): { blocks: Block[]; lineIds: string[] } {
     Id: `p${page}table`,
     BlockType: 'TABLE',
     Page: page,
-    Geometry: { BoundingBox: { Left: 0.1, Top: 0.4, Width: 0.7, Height: 0.1 } },
+    Geometry: {
+      BoundingBox: { Left: 0.1, Top: top, Width: 0.7, Height: texts.length * 0.05 },
+    },
     Relationships: [{ Type: 'CHILD', Ids: cellIds }],
+    ...(opts.confidence !== undefined ? { Confidence: opts.confidence } : {}),
+    ...(opts.entityTypes ? { EntityTypes: opts.entityTypes as Block['EntityTypes'] } : {}),
   });
   return { blocks, lineIds };
 }
@@ -195,5 +211,67 @@ describe('textractLayoutBlocksToTipTap tables (real block shape)', () => {
 
     const content = (textractLayoutBlocksToTipTap(blocks).content ?? []) as TipTapNode[];
     expect(types(content)).toEqual(['table', 'paragraph', 'table']);
+  });
+});
+
+describe('textractLayoutBlocksToTipTap false tables', () => {
+  const box: Box = { Left: 0.1, Top: 0.4, Width: 0.7, Height: 0.1 };
+  const convert = (blocks: Block[]) =>
+    (textractLayoutBlocksToTipTap(blocks).content ?? []) as TipTapNode[];
+  const docText = (nodes: TipTapNode[]) => nodes.map(allText).join(' ');
+
+  // Two numbered paragraphs that Textract split into a 2-column grid.
+  const proseRows = [
+    ['The plaintiff relies on the', 'presumption of resulting trust here.'],
+    ['The defendant says the father', 'intended to keep control of it.'],
+  ];
+
+  it('renders a low-confidence table as text', () => {
+    const table = gridTable(
+      [
+        ['Party', 'Role'],
+        ['Smith', 'Plaintiff'],
+      ],
+      { confidence: 30 },
+    );
+    const content = convert([layout('lt', 'LAYOUT_TABLE', table.lineIds, box), ...table.blocks]);
+    expect(types(content)).not.toContain('table');
+    expect(docText(content)).toContain('Plaintiff');
+  });
+
+  it('renders a prose-dominant table as text', () => {
+    const table = gridTable(proseRows, { entityTypes: ['SEMI_STRUCTURED_TABLE'] });
+    const content = convert([layout('lt', 'LAYOUT_TABLE', table.lineIds, box), ...table.blocks]);
+    expect(types(content)).not.toContain('table');
+    expect(docText(content)).toContain('presumption of resulting trust here.');
+  });
+
+  it('keeps a STRUCTURED_TABLE even when its cells are sentences', () => {
+    const table = gridTable(proseRows, { entityTypes: ['STRUCTURED_TABLE'] });
+    const content = convert([layout('lt', 'LAYOUT_TABLE', table.lineIds, box), ...table.blocks]);
+    expect(types(content)).toEqual(['table']);
+  });
+
+  it('places an orphan table at its position on the page, not at the end', () => {
+    const table = twoByTwoTable();
+    const content = convert([
+      ...bodyText('before', 'Text before the table.', 0.2),
+      ...bodyText('after', 'Text after the table.', 0.7),
+      ...table.blocks,
+    ]);
+    expect(types(content)).toEqual(['paragraph', 'table', 'paragraph']);
+    expect(allText(content[2]!)).toContain('after');
+  });
+
+  it('does not repeat an orphan table whose text was already rendered', () => {
+    const table = twoByTwoTable();
+    // A text block over half of the table: below the 80% absorb threshold, so
+    // its lines render as text and the TABLE stays unclaimed.
+    const content = convert([
+      layout('t1', 'LAYOUT_TEXT', table.lineIds, { ...box, Left: 0.05, Width: 0.95, Height: 0.2 }),
+      ...table.blocks,
+    ]);
+    expect(types(content)).not.toContain('table');
+    expect(docText(content).match(/Plaintiff/g)).toHaveLength(1);
   });
 });

@@ -12,6 +12,7 @@ import type { TipTapDoc, TipTapNode } from '@wren/types';
 import {
   headingLevelFromPlainText,
   isAllCapsHeadingText,
+  isProseDominantTable,
   isTocTitle,
   looksLikeBodyCopy,
   looksLikeStandaloneHeading,
@@ -393,6 +394,73 @@ function isListLine(line: Line): ListMarker | null {
 }
 
 /**
+ * Leading paragraph number that is not a list marker: `[12]`, `(a)`, `(iv)`,
+ * `(3)`, `¶ 4`. Judgments and pleadings number paragraphs this way, usually
+ * with a tab after the number.
+ */
+const PARAGRAPH_NUMBER_RE =
+  /^(?:\[\s*\d{1,3}\s*\]|\(\s*(?:\d{1,3}|[a-zA-Z]|[ivxlcdmIVXLCDM]{1,6})\s*\)|¶\s*\d{1,4})(?=\s|$)/;
+
+function startsWithParagraphNumber(line: Line): boolean {
+  return PARAGRAPH_NUMBER_RE.test(line.text.trim());
+}
+
+/** List item or numbered paragraph: never the first row of a borderless table. */
+function isMarkedLine(line: Line): boolean {
+  return isListLine(line) != null || startsWithParagraphNumber(line);
+}
+
+/**
+ * X where a marked line's text starts, when the marker is its own text item
+ * (`1.` then a tab then the text). Null when marker and text share one item.
+ */
+function markedTextStartX(line: Line): number | null {
+  if (line.runs.length < 2) return null;
+  const first = line.runs[0]!.text.trim();
+  const list = isListLine(line);
+  const isMarkerRun = list
+    ? first === list.marker.trim()
+    : PARAGRAPH_NUMBER_RE.test(first) && first.replace(PARAGRAPH_NUMBER_RE, '').trim() === '';
+  if (!isMarkerRun) return null;
+  const x = line.runs[1]!.x;
+  return x > line.minX ? x : null;
+}
+
+/**
+ * True when `next` wraps the text of a list item or numbered paragraph `prev`.
+ * The wrapped line must start at the item's text (hanging indent) or, for
+ * numbered paragraphs, back at the margin. Without this, each wrapped line of
+ * a tabbed item became its own paragraph (or a table cell).
+ */
+function continuesMarkedLine(
+  prev: Line,
+  next: Line,
+  medianFontSize: number,
+  indentGap: number,
+): boolean {
+  if (looksLikeStandaloneHeading(prev.text)) return false;
+  if (lineBoldRatio(prev) >= 0.75 && wordCount(prev.text) <= 12) return false;
+  if (headingLevelForLine(next, medianFontSize) != null) return false;
+
+  const tol = indentGap * 0.55;
+  const textX = markedTextStartX(prev);
+  const hanging = textX != null && Math.abs(next.minX - textX) <= tol;
+  const flush = startsWithParagraphNumber(prev) && Math.abs(next.minX - prev.minX) <= tol;
+  if (!hanging && !flush) return false;
+
+  if (
+    medianFontSize > 0 &&
+    Math.abs(prev.maxFontSize - next.maxFontSize) / medianFontSize > 0.25
+  ) {
+    return false;
+  }
+  const gap = next.y - prev.y;
+  if (gap <= 0 || gap > medianFontSize * SOFT_WRAP_GAP_RATIO) return false;
+  if (endsSentence(prev.text) && gap > medianFontSize * 1.35) return false;
+  return true;
+}
+
+/**
  * Drop the first `count` characters (after leading whitespace) from `runs`,
  * spanning run boundaries — the list marker is often its own text item.
  */
@@ -658,24 +726,6 @@ function clusterXs(xs: number[], clusterTolerance: number): number[] {
   return clusters.map((c) => c.reduce((a, b) => a + b, 0) / c.length);
 }
 
-/**
- * Assign each run to the right-most column starting at or before it. Nearest
- * column start would push the later words of a long left-aligned cell into
- * the next column.
- */
-function assignRunsToColumns(line: Line, columnXs: number[], tolerance: number): LineRun[][] {
-  const cells: LineRun[][] = columnXs.map(() => []);
-  const sorted = [...line.runs].sort((a, b) => a.x - b.x);
-  for (const run of sorted) {
-    let best = 0;
-    for (let c = 0; c < columnXs.length; c++) {
-      if (columnXs[c]! <= run.x + tolerance) best = c;
-    }
-    cells[best]!.push(run);
-  }
-  return cells;
-}
-
 function cellStarts(cells: LineRun[][], fallbackX: number): number[] {
   return cells.map((cell) => cell[0]?.x ?? fallbackX);
 }
@@ -748,7 +798,54 @@ function trimCellRuns(runs: LineRun[]): LineRun[] {
   return out.filter((r) => r.text.length > 0);
 }
 
-type RawTableRow = { line: Line; continuations: Line[] };
+/** A row line, its gap-split cells, and wrapped lines continuing one of its cells. */
+type RawTableRow = { line: Line; cells: LineRun[][]; continuations: Line[] };
+
+/** A borderless table with fewer rows needs every cell to be short. */
+const MIN_TABLE_ROWS = 3;
+/** Max words per cell for a two-row table ("Name / Score", "A / B"). */
+const COMPACT_CELL_MAX_WORDS = 4;
+
+function runsText(runs: LineRun[]): string {
+  return runs.map((r) => r.text).join('').replace(/\s+/g, ' ').trim();
+}
+
+function runsRight(runs: LineRun[]): number {
+  return runs.reduce((max, r) => Math.max(max, r.x + r.width), 0);
+}
+
+/**
+ * Right-most column starting at or before `x`. Nearest column start would
+ * push the later words of a long left-aligned cell into the next column.
+ */
+function columnFor(x: number, columnXs: number[], tolerance: number): number {
+  let best = 0;
+  for (let c = 0; c < columnXs.length; c++) {
+    if (columnXs[c]! <= x + tolerance) best = c;
+  }
+  return best;
+}
+
+/**
+ * Place a row's gap-split cells into the table's columns, each cell as a unit
+ * so a sentence is never divided between columns. Returns null when a cell
+ * runs past the start of the next column: that text crosses a column, so the
+ * block is prose, not a table.
+ */
+function placeRowCells(row: RawTableRow, columnXs: number[], tolerance: number): LineRun[][] | null {
+  const cells: LineRun[][] = columnXs.map(() => []);
+  for (const natural of row.cells) {
+    if (natural.length === 0) continue;
+    const col = columnFor(natural[0]!.x, columnXs, tolerance);
+    const nextX = columnXs[col + 1];
+    if (nextX !== undefined && runsRight(natural) > nextX - tolerance / 2) return null;
+    appendWrappedRuns(cells[col]!, natural);
+  }
+  for (const cont of row.continuations) {
+    appendWrappedRuns(cells[columnFor(cont.minX, columnXs, tolerance)]!, cont.runs);
+  }
+  return cells.map(trimCellRuns);
+}
 
 function tryTableBlock(
   lines: Line[],
@@ -765,7 +862,7 @@ function tryTableBlock(
   }
 
   // Gather rows: multi-column lines, plus wrapped cell text continuing a row.
-  const rawRows: RawTableRow[] = [{ line: first, continuations: [] }];
+  const rawRows: RawTableRow[] = [{ line: first, cells: firstCells, continuations: [] }];
   const starts = cellStarts(firstCells, first.minX);
   let columnXs = clusterXs(starts, scale.columnCluster);
   let i = start + 1;
@@ -789,7 +886,7 @@ function tryTableBlock(
       ) {
         break;
       }
-      rawRows.push({ line, continuations: [] });
+      rawRows.push({ line, cells: cols, continuations: [] });
       starts.push(...cellStarts(cols, line.minX));
       columnXs = clusterXs(starts, scale.columnCluster);
       i += 1;
@@ -805,15 +902,21 @@ function tryTableBlock(
   if (rawRows.length < 2) return null;
   if (columnXs.length < 2) return null;
 
-  const rows: TableRowCells[] = rawRows.map((row) => {
-    const cells = assignRunsToColumns(row.line, columnXs, scale.columnCluster);
-    for (const cont of row.continuations) {
-      assignRunsToColumns(cont, columnXs, scale.columnCluster).forEach((runs, c) =>
-        appendWrappedRuns(cells[c]!, runs),
-      );
-    }
-    return cells.map(trimCellRuns);
-  });
+  const rows: TableRowCells[] = [];
+  for (const row of rawRows) {
+    const cells = placeRowCells(row, columnXs, scale.columnCluster);
+    if (!cells) return null;
+    rows.push(cells);
+  }
+
+  // Two rows of short values ("Name / Score") are a table; two rows of
+  // anything longer are more often tabbed prose, so need a third row.
+  const rowTexts = rows.map((cells) => cells.map(runsText));
+  const compact = rowTexts.every((cells) =>
+    cells.every((t) => wordCount(t) <= COMPACT_CELL_MAX_WORDS),
+  );
+  if (rows.length < MIN_TABLE_ROWS && !compact) return null;
+  if (isProseDominantTable(rowTexts)) return null;
 
   return {
     end: i,
@@ -871,7 +974,19 @@ function shouldMergeSoftWrap(
   baselineX: number,
   indentGap: number,
 ): boolean {
-  if (isListLine(prev) || isListLine(next)) return false;
+  // A list item, or a numbered paragraph set off by a tab (or following a
+  // finished sentence), starts a new block. An untabbed "(1)" can be a wrapped
+  // line of prose ("under subsection / (1) of the Act"), so it may still merge.
+  if (isListLine(next)) return false;
+  if (
+    startsWithParagraphNumber(next) &&
+    (markedTextStartX(next) != null || endsSentence(prev.text))
+  ) {
+    return false;
+  }
+  if (isListLine(prev) || (startsWithParagraphNumber(prev) && markedTextStartX(prev) != null)) {
+    return continuesMarkedLine(prev, next, medianFontSize, indentGap);
+  }
   // Block merging across a genuine heading, but allow a line that is a heading
   // *only* because of its larger font to merge with another same-size
   // size-heading: a body paragraph set in a larger font arrives as short
@@ -1225,11 +1340,15 @@ function linesToBlocks(rawLines: Line[], layout: PageLayout): TipTapNode[] {
   const blocks: TipTapNode[] = [];
   let i = 0;
   while (i < lines.length) {
-    const table = tryTableBlock(lines, i, medianFontSize, scale);
-    if (table) {
-      blocks.push(table.table);
-      i = table.end;
-      continue;
+    // List items and numbered paragraphs come first: the tab after "1." or
+    // "[12]" looks like a column gap and used to turn them into tables.
+    if (!isMarkedLine(lines[i]!)) {
+      const table = tryTableBlock(lines, i, medianFontSize, scale);
+      if (table) {
+        blocks.push(table.table);
+        i = table.end;
+        continue;
+      }
     }
 
     const listInfo = isListLine(lines[i]!);
