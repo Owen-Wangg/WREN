@@ -8,6 +8,7 @@ import { ApiError } from '@/services/apiClient';
 import { purgeDeletedCatalogCaches } from '@/hooks/purgeDeletedCatalog';
 import { SystemUsageLimitsForm } from '@/features/system-admin/components/SystemUsageLimitsForm';
 import type { UsageLimits } from '@/features/system-admin/systemAdminSchemas';
+import { appConfig } from '@/config/env';
 
 type DepartmentWithCount = { id: string; name: string; prompt?: string | null; activeUserCount?: number };
 
@@ -257,7 +258,7 @@ export function SystemAdminDashboard() {
               <div>
                 <h3 className="text-xl font-semibold text-gray-900">Usage Limits</h3>
                 <p className="text-sm text-gray-600 mt-1">
-                  Lifetime maximum limits for Ask WREN, AI Debrief, uploads, and drafts
+                  Lifetime maximum limits for Ask {appConfig.appName}, AI Debrief, uploads, and drafts
                 </p>
               </div>
               <ChevronDown

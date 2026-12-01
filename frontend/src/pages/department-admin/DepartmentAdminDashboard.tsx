@@ -14,6 +14,7 @@ import {
 } from '@/features/department-admin/departmentAdminApi';
 import { DepartmentPromptEditor } from '@/features/department-admin/DepartmentPromptEditor';
 import { purgeDeletedCatalogCaches } from '@/hooks/purgeDeletedCatalog';
+import { appConfig } from '@/config/env';
 import { ApiError } from '@/services';
 
 function createErrorMessage(error: unknown): string {
@@ -65,7 +66,7 @@ type PromptTabId = 'department' | 'ask-wren';
 
 const PROMPT_TABS: ReadonlyArray<{ id: PromptTabId; label: string }> = [
   { id: 'department', label: 'Department Prompt' },
-  { id: 'ask-wren', label: 'Ask WREN Prompt' },
+  { id: 'ask-wren', label: `Ask ${appConfig.appName} Prompt` },
 ];
 
 function promptErrorMessage(error: unknown): string {
@@ -80,7 +81,7 @@ function promptErrorMessage(error: unknown): string {
     }
   }
   if (error instanceof Error) return error.message;
-  return 'Failed to save the Ask WREN prompt. Please try again.';
+  return `Failed to save the Ask ${appConfig.appName} prompt. Please try again.`;
 }
 
 export function DepartmentAdminDashboard() {
@@ -313,16 +314,16 @@ export function DepartmentAdminDashboard() {
             hidden={!promptsExpanded || activePromptTab !== 'ask-wren'}
             className="p-6"
           >
-        <h3 className="text-xl font-bold text-gray-900">Ask WREN Prompt</h3>
+        <h3 className="text-xl font-bold text-gray-900">Ask {appConfig.appName} Prompt</h3>
         <p className="mt-2 text-sm text-gray-600">
-          Add department-specific context for Ask WREN's Socratic coaching questions across
+          Add department-specific context for Ask {appConfig.appName}'s Socratic coaching questions across
           every document type in {activeDepartment.name}. Core coaching safeguards still apply.
         </p>
         <label
           htmlFor="department-ask-wren-prompt"
           className="mt-5 block text-sm font-semibold text-gray-900"
         >
-          Ask WREN coaching context
+          Ask {appConfig.appName} coaching context
         </label>
         <textarea
           id="department-ask-wren-prompt"
@@ -341,7 +342,7 @@ export function DepartmentAdminDashboard() {
             disabled={askWrenPromptMutation.isPending}
             className="rounded-lg bg-gray-900 px-5 py-2 text-sm font-semibold text-white hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            {askWrenPromptMutation.isPending ? 'Saving…' : 'Save Ask WREN Prompt'}
+            {askWrenPromptMutation.isPending ? 'Saving…' : `Save Ask ${appConfig.appName} Prompt`}
           </button>
           <button
             type="button"

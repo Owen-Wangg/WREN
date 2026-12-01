@@ -7,6 +7,8 @@ import {
   type DepartmentEnrollmentImportResult,
 } from '@wren/types';
 
+import { appConfig } from '@/config/env';
+
 import { importDepartmentEnrollments } from '../systemAdminApi';
 import { parseRosterCsv, type ParsedRoster } from '../rosterCsv';
 
@@ -176,7 +178,7 @@ export function ImportStudentsDialog({
             <Dialog.Description className="text-sm text-gray-600">
               Upload a CSV of student email addresses to add to Permitted users for{' '}
               <strong>{departmentName ?? 'this department'}</strong>. Use the email each student
-              signs in to WREN with. Students who already have an account are added right away;
+              signs in to {appConfig.appName} with. Students who already have an account are added right away;
               everyone else is added automatically the first time they sign in.
             </Dialog.Description>
 

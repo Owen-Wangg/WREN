@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 
+import { appConfig } from '@/config/env';
 import { usageLimitsSchema, type UsageLimits } from '@/features/system-admin/systemAdminSchemas';
 
 interface SystemUsageLimitsFormProps {
@@ -56,7 +57,7 @@ export function SystemUsageLimitsForm({
       <div className="space-y-6">
         <div>
           <label className="block text-sm font-semibold text-gray-900">
-            WREN Message Limit per Document
+            {appConfig.appName} Message Limit per Document
           </label>
           <input
             type="number"
