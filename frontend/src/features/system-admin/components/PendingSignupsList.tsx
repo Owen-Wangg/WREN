@@ -3,6 +3,8 @@ import * as Dialog from '@radix-ui/react-dialog';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { DepartmentEnrollment } from '@wren/types';
 
+import { appConfig } from '@/config/env';
+
 import {
   departmentRosterQueryKey,
   listDepartmentEnrollments,
@@ -51,7 +53,7 @@ export function PendingSignupsList({ departmentId }: PendingSignupsListProps) {
         Waiting for sign-up ({data.total})
       </h4>
       <p className="mt-1 text-xs text-gray-500">
-        No WREN account uses these emails yet. They become permitted users automatically the
+        No {appConfig.appName} account uses these emails yet. They become permitted users automatically the
         first time they sign in.
       </p>
       <div className="mt-2 rounded-lg border border-gray-200" aria-busy={pendingQuery.isFetching}>

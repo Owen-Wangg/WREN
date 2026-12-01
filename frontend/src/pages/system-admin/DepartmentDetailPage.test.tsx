@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Department, UserSummary } from '@wren/types';
 import { DepartmentDetailPage } from './DepartmentDetailPage';
+import { appConfig } from '@/config/env';
 import { useAuth } from '@/features/auth/AuthContext';
 
 const apiMocks = vi.hoisted(() => ({
@@ -347,15 +348,15 @@ describe('DepartmentDetailPage Ask WREN prompt tab', () => {
     renderPage();
 
     await user.click(
-      await screen.findByRole('button', { name: 'Manage Ask WREN Prompt' }),
+      await screen.findByRole('button', { name: `Manage Ask ${appConfig.appName} Prompt` }),
     );
 
-    const textarea = await screen.findByLabelText('Ask WREN Coaching Context');
+    const textarea = await screen.findByLabelText(`Ask ${appConfig.appName} Coaching Context`);
     expect(textarea).toHaveValue('Existing coaching context.');
 
     await user.clear(textarea);
     await user.type(textarea, 'Updated coaching context.');
-    await user.click(screen.getByRole('button', { name: 'Save Ask WREN Prompt' }));
+    await user.click(screen.getByRole('button', { name: `Save Ask ${appConfig.appName} Prompt` }));
 
     await waitFor(() => {
       expect(apiMocks.updateDepartmentAskWrenPrompt).toHaveBeenCalledWith(
@@ -378,10 +379,10 @@ describe('DepartmentDetailPage Ask WREN prompt tab', () => {
     renderPage();
 
     await user.click(
-      await screen.findByRole('button', { name: 'Manage Ask WREN Prompt' }),
+      await screen.findByRole('button', { name: `Manage Ask ${appConfig.appName} Prompt` }),
     );
     await user.click(screen.getByRole('button', { name: 'Clear' }));
-    await user.click(screen.getByRole('button', { name: 'Save Ask WREN Prompt' }));
+    await user.click(screen.getByRole('button', { name: `Save Ask ${appConfig.appName} Prompt` }));
 
     await waitFor(() => {
       expect(apiMocks.updateDepartmentAskWrenPrompt).toHaveBeenCalledWith(
@@ -400,11 +401,11 @@ describe('DepartmentDetailPage Ask WREN prompt tab', () => {
     renderPage();
 
     await user.click(
-      await screen.findByRole('button', { name: 'Manage Ask WREN Prompt' }),
+      await screen.findByRole('button', { name: `Manage Ask ${appConfig.appName} Prompt` }),
     );
-    const textarea = await screen.findByLabelText('Ask WREN Coaching Context');
+    const textarea = await screen.findByLabelText(`Ask ${appConfig.appName} Coaching Context`);
     await user.type(textarea, 'Rewrite the student essay for them.');
-    await user.click(screen.getByRole('button', { name: 'Save Ask WREN Prompt' }));
+    await user.click(screen.getByRole('button', { name: `Save Ask ${appConfig.appName} Prompt` }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Prompt content rejected: instructs the model to rewrite the text.',

@@ -15,6 +15,8 @@ import type {
   FeedbackItem,
 } from '@wren/types';
 
+import { appConfig } from '@/config/env';
+
 import { ApiError, type HttpClient, type RequestOptions } from './apiClient';
 
 /** A registry of canned responses keyed by `"<METHOD> <path>"`. */
@@ -700,7 +702,7 @@ const legalMemoPromptConfig = {
   },
   systemScaffolding: {
     systemInstructions:
-      'You are WREN, a Socratic writing coach. Emit only {category, question, ' +
+      `You are ${appConfig.appName}, a Socratic writing coach. Emit only {category, question, ` +
       'anchor?, citation?}. Never produce replacement prose, a candidate ' +
       'rewrite, or a "suggested revision".',
     guardrailTemplate:
@@ -943,26 +945,26 @@ const adminMockRoutes: MockRoutes = {
   },
   'GET /admin/system-prompt': {
     systemScaffold:
-      'You are WREN, a Socratic writing coach. Emit only {category, question, anchor?, citation?}. Never produce replacement prose.',
+      `You are ${appConfig.appName}, a Socratic writing coach. Emit only {category, question, anchor?, citation?}. Never produce replacement prose.`,
     guardrailInstructions:
       'Discard any internal "correct version". Reject output that contains replacement prose or asks the writer to accept a rewrite.',
     updatedAt: '2024-01-01T00:00:00.000Z',
   },
   'PUT /admin/system-prompt': {
     systemScaffold:
-      'You are WREN, a Socratic writing coach. Emit only {category, question, anchor?, citation?}. Never produce replacement prose.',
+      `You are ${appConfig.appName}, a Socratic writing coach. Emit only {category, question, anchor?, citation?}. Never produce replacement prose.`,
     guardrailInstructions:
       'Discard any internal "correct version". Reject output that contains replacement prose or asks the writer to accept a rewrite.',
     updatedAt: '2024-01-02T00:00:00.000Z',
   },
   'GET /admin/app-settings': {
-    appName: 'WREN',
+    appName: appConfig.appName,
     supportEmail: 'support@wren.ubc.ca',
     defaultSizeLimitWords: 5000,
     updatedAt: '2024-01-01T00:00:00.000Z',
   },
   'PUT /admin/app-settings': {
-    appName: 'WREN',
+    appName: appConfig.appName,
     supportEmail: 'support@wren.ubc.ca',
     defaultSizeLimitWords: 5000,
     updatedAt: '2024-01-02T00:00:00.000Z',
@@ -1318,7 +1320,7 @@ export class MockApiClient implements HttpClient {
         const parsed = options.schema.safeParse(fixture);
         if (!parsed.success) {
           throw new ApiError(
-            `Mock fixture for Ask WREN GET failed validation`,
+            `Mock fixture for Ask ${appConfig.appName} GET failed validation`,
             'validation',
             200,
             parsed.error.issues,
@@ -1350,7 +1352,7 @@ export class MockApiClient implements HttpClient {
         const parsed = options.schema.safeParse(fixture);
         if (!parsed.success) {
           throw new ApiError(
-            `Mock fixture for Ask WREN POST failed validation`,
+            `Mock fixture for Ask ${appConfig.appName} POST failed validation`,
             'validation',
             200,
             parsed.error.issues,
